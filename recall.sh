@@ -291,6 +291,14 @@ if first_msg:
     if skill_lines:
         lines.append("\n[cortex] Skills:")
         lines.extend(skill_lines)
+    try:                                  # a settings program the user configured (lib/settings_program.py)
+        import settings_program
+        _settings_line = settings_program.summary(cwd=cwd if os.path.isdir(cwd) else None)
+        if _settings_line:
+            lines.append("\n[cortex] Settings: " + _settings_line
+                         + " (settings_show for detail; settings_change only on the user's own words)")
+    except Exception:
+        pass
 
     skipped = len(candidates) - included_count
     if skipped > 0:
