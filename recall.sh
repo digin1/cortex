@@ -29,6 +29,8 @@ try:
     import onnxruntime
     onnxruntime.set_default_logger_severity(3)
     import chromadb
+except Exception:
+    pass                     # the store's libraries are missing or broken: the store step below says so and exits
 finally:
     os.dup2(_fd, 2)
     os.close(_fd)
@@ -97,11 +99,13 @@ def is_first_message(transcript_path):
 
 
 # A settings program's line (lib/settings_program.py) on a session's first prompt, worked out before the memory store
-# is reached, so a short prompt, an empty store or one that cannot be reached still shows it (Codex, review round 1)
+# is reached, so a short prompt, a store that is empty, cannot be loaded or cannot be reached, and a first prompt with
+# nothing else to show still show it
 sys.path.insert(0, os.path.expanduser("~/.claude/skills/cortex/lib"))
 _settings_line = None
+first_msg = is_first_message(transcript_path)
 try:
-    if is_first_message(transcript_path):
+    if first_msg:
         import settings_program
         _settings_line = settings_program.first_prompt_line(cwd=cwd if os.path.isdir(cwd) else None)
 except Exception:
@@ -120,9 +124,8 @@ if len(user_prompt.strip()) < 5:
     _exit_with_settings_line()
 
 # Connect to ChromaDB (HttpClient with PersistentClient fallback)
-from chroma_client import get_client, get_collection
-
 try:
+    from chroma_client import get_client, get_collection
     col = get_collection()
     if col.count() == 0:
         _exit_with_settings_line()
@@ -156,8 +159,10 @@ def detect_projects(cwd):
     return matched
 
 
-matched_projects = detect_projects(cwd)
-first_msg = is_first_message(transcript_path)
+try:
+    matched_projects = detect_projects(cwd)
+except Exception:
+    _exit_with_settings_line()
 
 # Detect "remember" intent globally — applies to both first and subsequent messages
 remember_keywords = ["remember", "recall", "do you know", "have you seen",
@@ -175,7 +180,10 @@ if first_msg:
     SUMMARY_LIMIT = 600  # 150 was cutting decision-critical clauses out of previews (2026-08-19)
 
     # ── Step 1: Collect all candidate memories with relevance scores ──
-    all_data = col.get(include=["documents", "metadatas"])
+    try:
+        all_data = col.get(include=["documents", "metadatas"])
+    except Exception:
+        _exit_with_settings_line()
 
     # Score every memory by relevance (lower = more relevant)
     # Tier 0 (always include): user, feedback — behavioral rules
@@ -316,6 +324,8 @@ if first_msg:
     if skipped > 0:
         lines.append(f"\n[cortex] Showing {included_count}/{included_count + skipped} memories (ranked by relevance). Use mcp__cortex__memory_search for more.")
 
+    if not (included_count > 0 or agent_lines):
+        _exit_with_settings_line()           # nothing else to show: the settings line alone
     if included_count > 0 or agent_lines:
         with open(ACTIVITY_FILE, "w") as af:
             af.write(f"loaded {included_count} (session start)")

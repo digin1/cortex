@@ -20,9 +20,19 @@ import settings_program as sp  # noqa: E402
 
 FAKE = textwrap.dedent('''\
     #!{python}
-    import json, os, sys, time
+    import json, os, signal, subprocess, sys, time
+    def _term(*_):
+        open(os.environ["FAKE_RECORD"] + ".term", "w").write("TERM")
+        if not os.environ.get("FAKE_IGNORE_TERM"):
+            sys.exit(0)
+    signal.signal(signal.SIGTERM, _term)
+    child = None
+    if os.environ.get("FAKE_CHILD"):             # a child that keeps the program's output pipe open
+        child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, "
+                                  "signal.SIG_IGN); time.sleep(120)"])
     with open(os.environ["FAKE_RECORD"], "w") as fh:
-        json.dump({{"argv": sys.argv[1:], "cwd": os.getcwd()}}, fh)
+        json.dump({{"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid(),
+                   "child": child.pid if child else None}}, fh)
     time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
     sys.stdout.write(os.environ.get("FAKE_OUT", "done\\n"))
     sys.stderr.write(os.environ.get("FAKE_ERR", ""))
@@ -40,9 +50,9 @@ class SettingsProgramTest(unittest.TestCase):
         self.record = os.path.join(self.tmp, "record.json")
         self.config = os.path.join(self.tmp, "cortex_config.json")
         self.saved = {k: os.environ.get(k) for k in ("CORTEX_CONFIG", "FAKE_RECORD", "FAKE_SLEEP", "FAKE_OUT",
-                                                     "FAKE_ERR", "FAKE_RC")}
+                                                     "FAKE_ERR", "FAKE_RC", "FAKE_IGNORE_TERM", "FAKE_CHILD")}
         os.environ.update(CORTEX_CONFIG=self.config, FAKE_RECORD=self.record)
-        for k in ("FAKE_SLEEP", "FAKE_OUT", "FAKE_ERR", "FAKE_RC"):
+        for k in ("FAKE_SLEEP", "FAKE_OUT", "FAKE_ERR", "FAKE_RC", "FAKE_IGNORE_TERM", "FAKE_CHILD"):
             os.environ.pop(k, None)
         self.configure(self.prog)
 
@@ -54,9 +64,110 @@ class SettingsProgramTest(unittest.TestCase):
                 os.environ[k] = v
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def configure(self, value):
+    def configure(self, value, **more):
         with open(self.config, "w") as fh:
-            json.dump({"auto_learn": True, "settings_program": value}, fh)
+            json.dump(dict({"auto_learn": True, "settings_program": value}, **more), fh)
+
+    def recorded(self):
+        with open(self.record) as fh:
+            return json.load(fh)
+
+    def gone(self, pid):
+        for _ in range(50):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return True
+            time.sleep(0.1)
+        return False
+
+    # ---- review round 2 (2026-11-29) ----
+    def test_a_hung_change_gets_term_before_kill(self):
+        os.environ["FAKE_SLEEP"] = "30"
+        old, sp.CHANGE_TIMEOUT_S = sp.CHANGE_TIMEOUT_S, 1
+        try:
+            self.assertIn("did not answer", sp.change("group.choice", "value-x", "use it"))
+        finally:
+            sp.CHANGE_TIMEOUT_S = old
+        self.assertTrue(os.path.exists(self.record + ".term"))       # kill() alone leaves no mark
+
+    def test_a_program_that_ignores_term_is_killed_after_the_grace(self):
+        os.environ.update(FAKE_SLEEP="60", FAKE_IGNORE_TERM="1")
+        old = (sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S)
+        sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = 1, 1
+        try:
+            t0 = time.monotonic()
+            self.assertIn("did not answer", sp.change("group.choice", "value-x", "use it"))
+            self.assertLess(time.monotonic() - t0, 8)
+        finally:
+            sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = old
+        self.assertTrue(self.gone(self.recorded()["pid"]))
+
+    def test_a_child_holding_the_output_pipe_does_not_block_the_answer(self):
+        """The program dies on TERM, but a child it started keeps its output pipe open: the answer still comes
+        within the deadline and the grace, and the child is stopped with the program's group (Codex, round 2)."""
+        os.environ.update(FAKE_SLEEP="60", FAKE_CHILD="1")
+        old = (sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S)
+        sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = 1, 1
+        try:
+            t0 = time.monotonic()
+            self.assertIn("did not answer", sp.change("group.choice", "value-x", "use it"))
+            self.assertLess(time.monotonic() - t0, 8)
+        finally:
+            sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = old
+        self.assertTrue(self.gone(self.recorded()["child"]))
+
+    def test_the_change_deadline_can_be_set_in_the_config(self):
+        """A program that tries values before saving them may need longer than the default: the user sets the
+        deadline next to the program's name (Codex, review round 2)."""
+        self.configure(self.prog, settings_change_timeout_s=2)
+        os.environ["FAKE_SLEEP"] = "1.2"
+        old, sp.CHANGE_TIMEOUT_S = sp.CHANGE_TIMEOUT_S, 1
+        try:
+            self.assertNotIn("did not answer", sp.change("group.choice", "value-x", "use it"))
+            for bad in ("abc", 0, -5, 99999, True):
+                self.configure(self.prog, settings_change_timeout_s=bad)
+                self.assertEqual(sp.change_timeout(), 1)
+        finally:
+            sp.CHANGE_TIMEOUT_S = old
+
+    def test_the_public_files_name_no_reviewer(self):
+        """Cortex is public and generic: no reviewer, account or meter of one user's set-up in its files."""
+        import re
+        for name in ("lib/settings_program.py", "mcp_server.py", "recall.sh", "SKILL.md"):
+            with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
+                text = fh.read()
+            self.assertFalse(re.search(r"(?i)codex|\belm\b|fresh-eyes|usage meter", text), name)
+
+    def _hook(self, prompt, **env):
+        import subprocess
+        home = os.path.join(self.tmp, "home")
+        os.makedirs(os.path.join(home, ".claude", "skills"), exist_ok=True)
+        link = os.path.join(home, ".claude", "skills", "cortex")
+        if not os.path.exists(link):
+            os.symlink(ROOT, link)                       # recall.sh finds lib/ under ~/.claude/skills/cortex
+        os.environ["FAKE_OUT"] = "group on, value-x\n"
+        p = subprocess.run(["bash", os.path.join(ROOT, "recall.sh")],
+                           input=json.dumps({"prompt": prompt, "transcript_path": "", "cwd": self.tmp}),
+                           env=dict(os.environ, HOME=home, **env), capture_output=True, text=True, timeout=60)
+        return p
+
+    def test_the_hook_shows_the_settings_line_on_a_short_first_prompt(self):
+        p = self._hook("hi")
+        ctx = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("[cortex] Settings: group on, value-x", ctx)
+
+    def test_the_hook_shows_the_settings_line_when_the_store_cannot_be_loaded(self):
+        """The memory store's library fails to import: the first prompt still gets the settings line (Codex, round
+        2). A stand-in chromadb that fails is put first on the path; the real store is never reached."""
+        fake = os.path.join(self.tmp, "no-store", "chromadb")
+        os.makedirs(fake)
+        with open(os.path.join(fake, "__init__.py"), "w") as fh:
+            fh.write("raise ImportError('a stand-in that fails, for this test')\n")
+        p = self._hook("please show me the review settings", PYTHONPATH=os.path.dirname(fake))
+        self.assertTrue(p.stdout.strip(), "the hook printed nothing")
+        ctx = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertIn("[cortex] Settings: group on, value-x", ctx)
 
     def recorded(self):
         with open(self.record) as fh:

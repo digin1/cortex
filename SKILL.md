@@ -318,6 +318,7 @@ When the user runs `/cortex config`, read and manage `~/.claude/.cortex_config` 
 | `auto_skills` | bool | `true` | Auto-suggest skills on session stop |
 | `auto_agents` | bool | `true` | Auto-suggest agents on session stop |
 | `settings_program` | path | none | A program that manages settings models may show and change (see below) |
+| `settings_change_timeout_s` | int | `120` | How long a `settings_change` may take (1 to 3600 s): raise it for a program that tries a value, perhaps more than once, before saving it |
 
 **Usage:**
 - `/cortex config` — show current config

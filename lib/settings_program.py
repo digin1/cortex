@@ -4,7 +4,10 @@
 Cortex knows nothing about the settings themselves. The program owns them: it checks every value, may try one before
 saving it, and keeps its own log. The user names it in ~/.claude/.cortex_config (CORTEX_CONFIG overrides the path):
 
-    {"settings_program": "/absolute/path/to/program"}
+    {"settings_program": "/absolute/path/to/program", "settings_change_timeout_s": 300}
+
+settings_change_timeout_s (optional, 1 to 3600, default 120) is how long a change may take: a program that tries a
+value before it saves it, perhaps more than once, may need longer than the default.
 
 The contract the program must meet (argv only, never a shell string):
 
@@ -22,11 +25,13 @@ model follows, and the log is what makes each change visible.
 import json
 import os
 import re
+import signal
 import subprocess
 
 CONFIG_KEY = "settings_program"
 SHOW_TIMEOUT_S = 30
-CHANGE_TIMEOUT_S = 120                   # a program may try a value before it saves it
+CHANGE_TIMEOUT_S = 120                   # a program may try a value before it saves it (the config can raise it)
+TIMEOUT_KEY = "settings_change_timeout_s"
 SUMMARY_TIMEOUT_S = 5
 CLIENT_RE = re.compile(r"[a-z0-9][a-z0-9._-]{0,39}")
 OUT_MAX = 8000
@@ -37,18 +42,36 @@ def config_path():
     return os.environ.get("CORTEX_CONFIG") or os.path.expanduser("~/.claude/.cortex_config")
 
 
+def _config():
+    """(the cortex config as a dict, None), or (None, "missing" | "unreadable")."""
+    try:
+        with open(config_path()) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        return None, "missing"
+    except (OSError, ValueError):
+        return None, "unreadable"
+    return (data, None) if isinstance(data, dict) else (None, "unreadable")
+
+
+def change_timeout():
+    """The change deadline: the config's settings_change_timeout_s when it is a whole number of seconds from 1 to
+    3600, else CHANGE_TIMEOUT_S."""
+    data, _why = _config()
+    value = data.get(TIMEOUT_KEY) if data else None
+    return value if type(value) is int and 0 < value <= 3600 else CHANGE_TIMEOUT_S
+
+
 def program():
     """(the program's path, None), or (None, why there is none)."""
     path = config_path()
     missing = "No settings program is configured (%s in %s)." % (CONFIG_KEY, path)
-    try:
-        with open(path) as fh:
-            data = json.load(fh)
-    except FileNotFoundError:
+    data, why = _config()
+    if why == "missing":
         return None, missing
-    except (OSError, ValueError):
+    if why:
         return None, "The cortex config %s could not be read." % path
-    value = data.get(CONFIG_KEY) if isinstance(data, dict) else None
+    value = data.get(CONFIG_KEY)
     if not value:
         return None, missing
     if not (isinstance(value, str) and os.path.isabs(value) and os.path.isfile(value) and os.access(value, os.X_OK)):
@@ -65,7 +88,7 @@ def _run(args, timeout, cwd=None):
         return None, why
     try:
         proc = subprocess.Popen([prog] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                stdin=subprocess.DEVNULL, cwd=cwd)
+                                stdin=subprocess.DEVNULL, cwd=cwd, start_new_session=True)
     except OSError as e:
         return None, "The settings program could not be started (%s)." % (e.strerror or type(e).__name__)
     try:
@@ -75,8 +98,21 @@ def _run(args, timeout, cwd=None):
         try:
             proc.communicate(timeout=STOP_GRACE_S)
         except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.communicate()
+            # still running, or gone with a child of it holding the output pipes open: stop its whole group and stop
+            # waiting for the pipes (an unbounded wait here would never answer)
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            for pipe in (proc.stdout, proc.stderr):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                pass
         return None, "The settings program did not answer within %gs; nothing is known to have changed." % timeout
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), None
 
@@ -106,7 +142,7 @@ def change(name, value, words, scope="", client="", cwd=None):
         client = "model"
     args = ["set", name, value] + (["--project", scope] if scope else []) + ["--by", client,
                                                                              "--words", words[:WORDS_MAX]]
-    r, why = _run(args, CHANGE_TIMEOUT_S, cwd)
+    r, why = _run(args, change_timeout(), cwd)
     if r is None:
         return why
     if r.returncode == 0:
