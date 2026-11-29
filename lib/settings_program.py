@@ -56,18 +56,29 @@ def program():
     return value, None
 
 
+STOP_GRACE_S = 10                        # after SIGTERM, time for the program to stop what it started
+
+
 def _run(args, timeout, cwd=None):
     prog, why = program()
     if not prog:
         return None, why
     try:
-        r = subprocess.run([prog] + args, capture_output=True, text=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL, cwd=cwd)
-    except subprocess.TimeoutExpired:
-        return None, "The settings program did not answer within %gs; nothing is known to have changed." % timeout
+        proc = subprocess.Popen([prog] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                stdin=subprocess.DEVNULL, cwd=cwd)
     except OSError as e:
         return None, "The settings program could not be started (%s)." % (e.strerror or type(e).__name__)
-    return r, None
+    try:
+        out, err = proc.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.terminate()                         # SIGTERM first, so it can clean up what it started
+        try:
+            proc.communicate(timeout=STOP_GRACE_S)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.communicate()
+        return None, "The settings program did not answer within %gs; nothing is known to have changed." % timeout
+    return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), None
 
 
 def _said(r):
@@ -101,6 +112,15 @@ def change(name, value, words, scope="", client="", cwd=None):
     if r.returncode == 0:
         return _said(r)
     return "Not changed (exit %d): %s" % (r.returncode, _said(r))
+
+
+def first_prompt_line(cwd=None):
+    """The [cortex] Settings line for a session's first prompt, or None (no program, or nothing said)."""
+    text = summary(cwd)
+    if not text:
+        return None
+    return ("[cortex] Settings: " + text
+            + " (settings_show for detail; settings_change only on the user's own words)")
 
 
 def summary(cwd=None):

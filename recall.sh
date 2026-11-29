@@ -67,22 +67,6 @@ for _pat in _skip_patterns:
     if _pat in _prompt_lower:
         sys.exit(0)
 
-# Skip very short or empty prompts
-if len(user_prompt.strip()) < 5:
-    sys.exit(0)
-
-# Connect to ChromaDB (HttpClient with PersistentClient fallback)
-sys.path.insert(0, os.path.expanduser("~/.claude/skills/cortex/lib"))
-from chroma_client import get_client, get_collection
-
-try:
-    col = get_collection()
-    if col.count() == 0:
-        sys.exit(0)
-except Exception:
-    sys.exit(0)
-
-
 # ================================================================
 # Detect first message (no assistant replies in transcript yet)
 # ================================================================
@@ -110,6 +94,40 @@ def is_first_message(transcript_path):
     except:
         pass
     return True
+
+
+# A settings program's line (lib/settings_program.py) on a session's first prompt, worked out before the memory store
+# is reached, so a short prompt, an empty store or one that cannot be reached still shows it (Codex, review round 1)
+sys.path.insert(0, os.path.expanduser("~/.claude/skills/cortex/lib"))
+_settings_line = None
+try:
+    if is_first_message(transcript_path):
+        import settings_program
+        _settings_line = settings_program.first_prompt_line(cwd=cwd if os.path.isdir(cwd) else None)
+except Exception:
+    _settings_line = None
+
+
+def _exit_with_settings_line():
+    if _settings_line:
+        print(json.dumps({"suppressOutput": True, "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "additionalContext": _settings_line}}))
+    sys.exit(0)
+
+
+# Skip very short or empty prompts
+if len(user_prompt.strip()) < 5:
+    _exit_with_settings_line()
+
+# Connect to ChromaDB (HttpClient with PersistentClient fallback)
+from chroma_client import get_client, get_collection
+
+try:
+    col = get_collection()
+    if col.count() == 0:
+        _exit_with_settings_line()
+except Exception:
+    _exit_with_settings_line()
 
 
 # ================================================================
@@ -291,14 +309,8 @@ if first_msg:
     if skill_lines:
         lines.append("\n[cortex] Skills:")
         lines.extend(skill_lines)
-    try:                                  # a settings program the user configured (lib/settings_program.py)
-        import settings_program
-        _settings_line = settings_program.summary(cwd=cwd if os.path.isdir(cwd) else None)
-        if _settings_line:
-            lines.append("\n[cortex] Settings: " + _settings_line
-                         + " (settings_show for detail; settings_change only on the user's own words)")
-    except Exception:
-        pass
+    if _settings_line:                    # a settings program the user configured (worked out above)
+        lines.append("\n" + _settings_line)
 
     skipped = len(candidates) - included_count
     if skipped > 0:

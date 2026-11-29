@@ -132,5 +132,44 @@ class SettingsProgramTest(unittest.TestCase):
         self.assertEqual(os.path.realpath(self.recorded()["cwd"]), os.path.realpath(self.tmp))
 
 
+    # ---- review round 1 (2026-11-29) ----
+
+    def test_the_first_prompt_line_is_the_summary_with_how_to_use_it(self):
+        os.environ["FAKE_OUT"] = "Settings: group on, value-x\n"
+        line = sp.first_prompt_line()
+        self.assertTrue(line.startswith("[cortex] Settings: Settings: group on, value-x"), line)
+        self.assertIn("settings_change only on the user's own words", line)
+        os.unlink(self.config)
+        self.assertIsNone(sp.first_prompt_line())
+
+    def test_a_hung_change_is_stopped_with_a_term_first(self):
+        os.environ["FAKE_SLEEP"] = "30"
+        old = sp.CHANGE_TIMEOUT_S
+        sp.CHANGE_TIMEOUT_S = 1
+        try:
+            t0 = time.monotonic()
+            out = sp.change("group.choice", "value-x", "use it")
+        finally:
+            sp.CHANGE_TIMEOUT_S = old
+        self.assertIn("did not answer", out)
+        self.assertLess(time.monotonic() - t0, 15)
+
+    def test_the_mcp_tool_passes_the_clients_name(self):
+        import importlib.util
+        import types
+        spec = importlib.util.spec_from_file_location("cortex_mcp_server", os.path.join(ROOT, "mcp_server.py"))
+        server = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(server)
+        ctx = types.SimpleNamespace(session=types.SimpleNamespace(client_params=types.SimpleNamespace(
+            clientInfo=types.SimpleNamespace(name="Opencode"))))
+        tool = getattr(server.settings_change, "fn", server.settings_change)
+        tool("group.choice", "value-x", "use value-x", "", ctx)
+        argv = self.recorded()["argv"]
+        self.assertEqual(argv[argv.index("--by") + 1], "opencode")
+        tool("group.choice", "value-y", "use value-y", "", None)
+        argv = self.recorded()["argv"]
+        self.assertEqual(argv[argv.index("--by") + 1], "model")
+
+
 if __name__ == "__main__":
     unittest.main()
