@@ -119,6 +119,15 @@ def _exit_with_settings_line():
     sys.exit(0)
 
 
+def _exit_with_settings_line_now():
+    """The same, from an exception hook, where sys.exit cannot end the run cleanly."""
+    if _settings_line:
+        print(json.dumps({"suppressOutput": True, "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit", "additionalContext": _settings_line}}))
+    sys.stdout.flush()
+    os._exit(0)
+
+
 # Skip very short or empty prompts
 if len(user_prompt.strip()) < 5:
     _exit_with_settings_line()
@@ -175,6 +184,12 @@ is_remember_query = any(kw in prompt_lower for kw in remember_keywords)
 # FIRST MESSAGE: Relevance-ranked context load
 # ================================================================
 if first_msg:
+    def _settings_line_on_error(_kind, _value, _tb):
+        # Anything unexpected below (a store answer of an odd shape, say): the first prompt still shows the settings
+        # line, as the guarded steps above do, instead of nothing at all (review round 3).
+        _exit_with_settings_line_now()
+    sys.excepthook = _settings_line_on_error
+
     MAX_OUTPUT = 16000  # total output cap (memories + inventory + JSON); raised with SUMMARY_LIMIT so breadth is kept
     INVENTORY_RESERVE = 2500  # reserve for agent/skill/doc inventory
     SUMMARY_LIMIT = 600  # 150 was cutting decision-critical clauses out of previews (2026-08-19)
@@ -197,8 +212,8 @@ if first_msg:
 
     for i in range(len(all_data["ids"])):
         mid = all_data["ids"][i]
-        doc = all_data["documents"][i]
-        meta = all_data["metadatas"][i]
+        doc = all_data["documents"][i] or ""         # the store can hold a memory with no text or no metadata
+        meta = all_data["metadatas"][i] or {}
         mtype = meta.get("type", "general")
         mproject = meta.get("project", "")
 
@@ -327,8 +342,11 @@ if first_msg:
     if not (included_count > 0 or agent_lines):
         _exit_with_settings_line()           # nothing else to show: the settings line alone
     if included_count > 0 or agent_lines:
-        with open(ACTIVITY_FILE, "w") as af:
-            af.write(f"loaded {included_count} (session start)")
+        try:                                     # the status line's note: best effort, never the context's cost
+            with open(ACTIVITY_FILE, "w") as af:
+                af.write(f"loaded {included_count} (session start)")
+        except OSError:
+            pass
 
         # Log recalled IDs
         try:

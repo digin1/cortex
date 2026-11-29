@@ -98,21 +98,22 @@ def _run(args, timeout, cwd=None):
         try:
             proc.communicate(timeout=STOP_GRACE_S)
         except subprocess.TimeoutExpired:
-            # still running, or gone with a child of it holding the output pipes open: stop its whole group and stop
-            # waiting for the pipes (an unbounded wait here would never answer)
+            pass
+        # Then its whole group, whether it has gone or not: a child it started may still be running (review round 3),
+        # or hold the output pipes open; and stop waiting for the pipes (an unbounded wait here would never answer).
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        for pipe in (proc.stdout, proc.stderr):
             try:
-                os.killpg(proc.pid, signal.SIGKILL)
+                pipe.close()
             except OSError:
                 pass
-            for pipe in (proc.stdout, proc.stderr):
-                try:
-                    pipe.close()
-                except OSError:
-                    pass
-            try:
-                proc.wait(timeout=2)
-            except subprocess.TimeoutExpired:
-                pass
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            pass
         return None, "The settings program did not answer within %gs; nothing is known to have changed." % timeout
     return subprocess.CompletedProcess(proc.args, proc.returncode, out, err), None
 

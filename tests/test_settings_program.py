@@ -27,9 +27,12 @@ FAKE = textwrap.dedent('''\
             sys.exit(0)
     signal.signal(signal.SIGTERM, _term)
     child = None
-    if os.environ.get("FAKE_CHILD"):             # a child that keeps the program's output pipe open
-        child = subprocess.Popen([sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, "
-                                  "signal.SIG_IGN); time.sleep(120)"])
+    if os.environ.get("FAKE_CHILD"):             # a child that ignores TERM and keeps the program's output pipe open,
+        quiet = os.environ.get("FAKE_CHILD_IO") == "devnull"      # or one with its output elsewhere,
+        leave = "os.setsid(); " if os.environ.get("FAKE_CHILD_SETSID") else ""   # or one that left the group
+        child = subprocess.Popen([sys.executable, "-c", "import os, signal, time; " + leave + "signal.signal("
+                                  "signal.SIGTERM, signal.SIG_IGN); time.sleep(120)"],
+                                 stdout=subprocess.DEVNULL if quiet else None, stderr=subprocess.DEVNULL if quiet else None)
     with open(os.environ["FAKE_RECORD"], "w") as fh:
         json.dump({{"argv": sys.argv[1:], "cwd": os.getcwd(), "pid": os.getpid(),
                    "child": child.pid if child else None}}, fh)
@@ -49,10 +52,11 @@ class SettingsProgramTest(unittest.TestCase):
         os.chmod(self.prog, os.stat(self.prog).st_mode | stat.S_IXUSR)
         self.record = os.path.join(self.tmp, "record.json")
         self.config = os.path.join(self.tmp, "cortex_config.json")
-        self.saved = {k: os.environ.get(k) for k in ("CORTEX_CONFIG", "FAKE_RECORD", "FAKE_SLEEP", "FAKE_OUT",
-                                                     "FAKE_ERR", "FAKE_RC", "FAKE_IGNORE_TERM", "FAKE_CHILD")}
+        fakes = ("FAKE_SLEEP", "FAKE_OUT", "FAKE_ERR", "FAKE_RC", "FAKE_IGNORE_TERM", "FAKE_CHILD", "FAKE_CHILD_IO",
+                 "FAKE_CHILD_SETSID")
+        self.saved = {k: os.environ.get(k) for k in ("CORTEX_CONFIG", "FAKE_RECORD") + fakes}
         os.environ.update(CORTEX_CONFIG=self.config, FAKE_RECORD=self.record)
-        for k in ("FAKE_SLEEP", "FAKE_OUT", "FAKE_ERR", "FAKE_RC", "FAKE_IGNORE_TERM", "FAKE_CHILD"):
+        for k in fakes:
             os.environ.pop(k, None)
         self.configure(self.prog)
 
@@ -105,7 +109,7 @@ class SettingsProgramTest(unittest.TestCase):
 
     def test_a_child_holding_the_output_pipe_does_not_block_the_answer(self):
         """The program dies on TERM, but a child it started keeps its output pipe open: the answer still comes
-        within the deadline and the grace, and the child is stopped with the program's group (Codex, round 2)."""
+        within the deadline and the grace, and the child is stopped with the program's group (review round 2)."""
         os.environ.update(FAKE_SLEEP="60", FAKE_CHILD="1")
         old = (sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S)
         sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = 1, 1
@@ -117,9 +121,43 @@ class SettingsProgramTest(unittest.TestCase):
             sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = old
         self.assertTrue(self.gone(self.recorded()["child"]))
 
+    # ---- review round 3 (2026-11-29) ----
+    def test_a_child_left_in_the_group_is_stopped_when_the_program_goes_on_term(self):
+        """The program leaves on TERM within the grace, but a child it started (its output elsewhere) ignores TERM:
+        the whole group is still stopped (it used to be stopped only when the program outlived the grace)."""
+        os.environ.update(FAKE_SLEEP="60", FAKE_CHILD="1", FAKE_CHILD_IO="devnull")
+        old = (sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S)
+        sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = 1, 2
+        try:
+            self.assertIn("did not answer", sp.change("group.choice", "value-x", "use it"))
+        finally:
+            sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = old
+        self.assertTrue(os.path.exists(self.record + ".term"))
+        child = self.recorded()["child"]
+        if not self.gone(child):
+            os.kill(child, 9)
+            self.fail("the child left in the program's group outlived the stop")
+
+    def test_a_child_that_left_the_group_cannot_hold_the_answer(self):
+        """A child that left the program's group keeps the output pipes open: the group stop cannot reach it, and the
+        answer still comes within the deadline and the grace (the wait for the pipes is bounded)."""
+        os.environ.update(FAKE_SLEEP="60", FAKE_CHILD="1", FAKE_CHILD_SETSID="1")
+        old = (sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S)
+        sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = 1, 1
+        try:
+            t0 = time.monotonic()
+            self.assertIn("did not answer", sp.change("group.choice", "value-x", "use it"))
+            self.assertLess(time.monotonic() - t0, 8)
+        finally:
+            sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = old
+            try:
+                os.kill(self.recorded()["child"], 9)
+            except (OSError, ValueError, KeyError):
+                pass
+
     def test_the_change_deadline_can_be_set_in_the_config(self):
         """A program that tries values before saving them may need longer than the default: the user sets the
-        deadline next to the program's name (Codex, review round 2)."""
+        deadline next to the program's name (review round 2)."""
         self.configure(self.prog, settings_change_timeout_s=2)
         os.environ["FAKE_SLEEP"] = "1.2"
         old, sp.CHANGE_TIMEOUT_S = sp.CHANGE_TIMEOUT_S, 1
@@ -132,12 +170,17 @@ class SettingsProgramTest(unittest.TestCase):
             sp.CHANGE_TIMEOUT_S = old
 
     def test_the_public_files_name_no_reviewer(self):
-        """Cortex is public and generic: no reviewer, account or meter of one user's set-up in its files."""
+        """Cortex is public and generic: no reviewer, account or meter of one user's set-up in its files, its
+        settings tests and their planted-bug runner included (review round 3)."""
+        import glob
         import re
-        for name in ("lib/settings_program.py", "mcp_server.py", "recall.sh", "SKILL.md"):
+        pattern = re.compile(r"(?i)codex|\belm\b|fresh-eyes|usage meter|review settings")
+        names = ["lib/settings_program.py", "mcp_server.py", "recall.sh", "SKILL.md"] + sorted(
+            os.path.relpath(p, ROOT) for p in glob.glob(os.path.join(ROOT, "tests", "*settings*.py")))
+        for name in names:
             with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
-                text = fh.read()
-            self.assertFalse(re.search(r"(?i)codex|\belm\b|fresh-eyes|usage meter", text), name)
+                bad = [ln.strip() for ln in fh if pattern.search(ln) and "pattern = re.compile" not in ln]
+            self.assertFalse(bad, (name, bad[:3]))
 
     def _hook(self, prompt, **env):
         import subprocess
@@ -158,13 +201,13 @@ class SettingsProgramTest(unittest.TestCase):
         self.assertIn("[cortex] Settings: group on, value-x", ctx)
 
     def test_the_hook_shows_the_settings_line_when_the_store_cannot_be_loaded(self):
-        """The memory store's library fails to import: the first prompt still gets the settings line (Codex, round
+        """The memory store's library fails to import: the first prompt still gets the settings line (review round
         2). A stand-in chromadb that fails is put first on the path; the real store is never reached."""
         fake = os.path.join(self.tmp, "no-store", "chromadb")
         os.makedirs(fake)
         with open(os.path.join(fake, "__init__.py"), "w") as fh:
             fh.write("raise ImportError('a stand-in that fails, for this test')\n")
-        p = self._hook("please show me the review settings", PYTHONPATH=os.path.dirname(fake))
+        p = self._hook("please show me the settings", PYTHONPATH=os.path.dirname(fake))
         self.assertTrue(p.stdout.strip(), "the hook printed nothing")
         ctx = json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertIn("[cortex] Settings: group on, value-x", ctx)
@@ -172,6 +215,69 @@ class SettingsProgramTest(unittest.TestCase):
     def recorded(self):
         with open(self.record) as fh:
             return json.load(fh)
+
+    # ---- review round 3: a store that is reachable but answers nothing usable ----
+    STANDIN = textwrap.dedent('''\
+        MODE = %r
+        class _Col:
+            def count(self):
+                return 1
+            def get(self, include=None):
+                docs = "documents" in (include or [])
+                if MODE == "read-fails" and docs or MODE == "scan-fails" and not docs:
+                    raise RuntimeError("a stand-in store that fails, for this test")
+                if MODE == "empty":
+                    return {"ids": [], "documents": [], "metadatas": []}
+                if MODE == "odd-shape" and docs:
+                    return {"ids": ["m1"], "documents": [], "metadatas": []}
+                return {"ids": ["m1"], "documents": [None if MODE == "no-text" else "a rule kept for this test"],
+                        "metadatas": [{"type": "feedback"}]}
+            def query(self, **kw):
+                raise RuntimeError("a stand-in")
+        class _Client:
+            def heartbeat(self):
+                return 1
+            def get_or_create_collection(self, **kw):
+                return _Col()
+        def HttpClient(**kw):
+            return _Client()
+        def PersistentClient(**kw):
+            return _Client()
+        ''')
+
+    def _standin_hook(self, mode):
+        """The hook on a first prompt with a stand-in chromadb first on the path (the real store is never reached; the
+        legacy collection name keeps the embedding service out of it)."""
+        pkg = os.path.join(self.tmp, "standin-" + mode, "chromadb")
+        os.makedirs(pkg)
+        with open(os.path.join(pkg, "__init__.py"), "w") as fh:
+            fh.write(self.STANDIN % mode)
+        p = self._hook("please show me the settings", PYTHONPATH=os.path.dirname(pkg), CORTEX_COLLECTION="claude_memories")
+        self.assertTrue(p.stdout.strip(), "the hook printed nothing")
+        return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    def test_the_hook_shows_the_settings_line_alone_when_nothing_else_qualifies(self):
+        self.assertIn("[cortex] Settings: group on, value-x", self._standin_hook("empty"))
+
+    def test_the_hook_shows_the_settings_line_when_the_memories_cannot_be_read(self):
+        self.assertIn("[cortex] Settings: group on, value-x", self._standin_hook("read-fails"))
+
+    def test_the_hook_shows_the_settings_line_when_the_project_scan_fails(self):
+        self.assertIn("[cortex] Settings: group on, value-x", self._standin_hook("scan-fails"))
+
+    def test_a_memory_with_no_text_does_not_cost_the_first_prompt_its_context(self):
+        ctx = self._standin_hook("no-text")
+        self.assertIn("[cortex] Settings: group on, value-x", ctx)
+        self.assertIn("m1", ctx)
+
+    def test_an_activity_file_that_cannot_be_written_does_not_cost_the_context(self):
+        os.makedirs(os.path.join(self.tmp, "home", ".claude", ".cortex_activity"))   # a folder where the file goes
+        ctx = self._standin_hook("one")
+        self.assertIn("[cortex] Settings: group on, value-x", ctx)
+        self.assertIn("a rule kept for this test", ctx)
+
+    def test_a_store_answer_of_an_odd_shape_still_shows_the_settings_line(self):
+        self.assertIn("[cortex] Settings: group on, value-x", self._standin_hook("odd-shape"))
 
     def test_show_runs_the_configured_program(self):
         os.environ["FAKE_OUT"] = "group.choice  value-x  global\n"
