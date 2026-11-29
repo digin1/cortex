@@ -154,7 +154,7 @@ def detect_projects(cwd):
     all_data = col.get(include=["metadatas"])
     known_projects = set()
     for m in all_data["metadatas"]:
-        p = m.get("project", "")
+        p = (m or {}).get("project", "")          # a memory saved with no metadata (the store allows it)
         if p and p != "global":
             known_projects.add(p)
 
@@ -184,10 +184,14 @@ is_remember_query = any(kw in prompt_lower for kw in remember_keywords)
 # FIRST MESSAGE: Relevance-ranked context load
 # ================================================================
 if first_msg:
-    def _settings_line_on_error(_kind, _value, _tb):
-        # Anything unexpected below (a store answer of an odd shape, say): the first prompt still shows the settings
-        # line, as the guarded steps above do, instead of nothing at all (review round 3).
-        _exit_with_settings_line_now()
+    def _settings_line_on_error(kind, value, tb):
+        # An unexpected error below (a store answer of an odd shape, say): the first prompt still shows the settings
+        # line, as the guarded steps above do, instead of nothing at all (review round 3). An interrupt is a stop, not
+        # an error, and with no settings line there is nothing to show instead: both end as Python ends them
+        # (review round 4).
+        if _settings_line and issubclass(kind, Exception):
+            _exit_with_settings_line_now()
+        sys.__excepthook__(kind, value, tb)
     sys.excepthook = _settings_line_on_error
 
     MAX_OUTPUT = 16000  # total output cap (memories + inventory + JSON); raised with SUMMARY_LIMIT so breadth is kept

@@ -56,6 +56,18 @@ MUTANTS = [  # (name, file, old, new): old must be found exactly once
      '        with open(ACTIVITY_FILE, "w") as af:\n            af.write(f"loaded {included_count} (session start)")'),
     ('no safety net on the first prompt', HOOK, '    sys.excepthook = _settings_line_on_error\n',
      ''),
+    # ---- review round 4 (2026-11-29) ----
+    ('output that is not text breaks the stop', LIB,
+     '                                errors="replace",        # output that is not text never stops the answer or the stop\n',
+     ''),
+    ('a memory with no metadata breaks the project scan', HOOK, '        p = (m or {}).get("project", "")',
+     '        p = m.get("project", "")'),
+    ('a memory with no metadata breaks the first prompt', HOOK, '        meta = all_data["metadatas"][i] or {}',
+     '        meta = all_data["metadatas"][i]'),
+    ('an interrupt answered with the settings line', HOOK, '        if _settings_line and issubclass(kind, Exception):',
+     '        if _settings_line:'),
+    ('an error hidden when there is no settings line to show', HOOK,
+     '        if _settings_line and issubclass(kind, Exception):', '        if issubclass(kind, Exception):'),
 ]
 
 

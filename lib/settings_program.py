@@ -88,7 +88,8 @@ def _run(args, timeout, cwd=None):
         return None, why
     try:
         proc = subprocess.Popen([prog] + args, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-                                stdin=subprocess.DEVNULL, cwd=cwd, start_new_session=True)
+                                errors="replace",        # output that is not text never stops the answer or the stop
+                                stdin=subprocess.DEVNULL, cwd=cwd, start_new_session=True)   # (review round 4)
     except OSError as e:
         return None, "The settings program could not be started (%s)." % (e.strerror or type(e).__name__)
     try:

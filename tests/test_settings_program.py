@@ -23,6 +23,9 @@ FAKE = textwrap.dedent('''\
     import json, os, signal, subprocess, sys, time
     def _term(*_):
         open(os.environ["FAKE_RECORD"] + ".term", "w").write("TERM")
+        if os.environ.get("FAKE_TERM_BAD_BYTES"):       # half a UTF-8 character on its way out
+            sys.stderr.buffer.write(b"\\xc3")
+            sys.stderr.flush()
         if not os.environ.get("FAKE_IGNORE_TERM"):
             sys.exit(0)
     signal.signal(signal.SIGTERM, _term)
@@ -53,7 +56,7 @@ class SettingsProgramTest(unittest.TestCase):
         self.record = os.path.join(self.tmp, "record.json")
         self.config = os.path.join(self.tmp, "cortex_config.json")
         fakes = ("FAKE_SLEEP", "FAKE_OUT", "FAKE_ERR", "FAKE_RC", "FAKE_IGNORE_TERM", "FAKE_CHILD", "FAKE_CHILD_IO",
-                 "FAKE_CHILD_SETSID")
+                 "FAKE_CHILD_SETSID", "FAKE_TERM_BAD_BYTES")
         self.saved = {k: os.environ.get(k) for k in ("CORTEX_CONFIG", "FAKE_RECORD") + fakes}
         os.environ.update(CORTEX_CONFIG=self.config, FAKE_RECORD=self.record)
         for k in fakes:
@@ -137,6 +140,23 @@ class SettingsProgramTest(unittest.TestCase):
         if not self.gone(child):
             os.kill(child, 9)
             self.fail("the child left in the program's group outlived the stop")
+
+    # ---- review round 4 (2026-11-29) ----
+    def test_output_that_is_not_text_while_the_program_stops_still_gets_an_answer(self):
+        """Review round 4: a program that wrote half a UTF-8 character as it left on TERM made the stop's read
+        of its output raise, so the tool failed and the program's group was never stopped."""
+        os.environ.update(FAKE_SLEEP="60", FAKE_CHILD="1", FAKE_CHILD_IO="devnull", FAKE_TERM_BAD_BYTES="1")
+        old = (sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S)
+        sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = 1, 2
+        try:
+            self.assertIn("did not answer", sp.change("group.choice", "value-x", "use it"))
+        finally:                        # the child goes whatever the result, so a failing run leaves nothing behind
+            sp.CHANGE_TIMEOUT_S, sp.STOP_GRACE_S = old
+            child = self.recorded()["child"]
+            left = not self.gone(child)
+            if left:
+                os.kill(child, 9)
+        self.assertFalse(left, "the child left in the program's group outlived the stop")
 
     def test_a_child_that_left_the_group_cannot_hold_the_answer(self):
         """A child that left the program's group keeps the output pipes open: the group stop cannot reach it, and the
@@ -228,6 +248,11 @@ class SettingsProgramTest(unittest.TestCase):
                     raise RuntimeError("a stand-in store that fails, for this test")
                 if MODE == "empty":
                     return {"ids": [], "documents": [], "metadatas": []}
+                if MODE == "interrupt" and docs:
+                    raise KeyboardInterrupt
+                if MODE == "no-meta":
+                    return {"ids": ["m0", "m1"], "documents": ["a memory saved with no metadata", "a rule kept for this test"],
+                            "metadatas": [None, {"type": "feedback"}]}
                 if MODE == "odd-shape" and docs:
                     return {"ids": ["m1"], "documents": [], "metadatas": []}
                 return {"ids": ["m1"], "documents": [None if MODE == "no-text" else "a rule kept for this test"],
@@ -245,14 +270,18 @@ class SettingsProgramTest(unittest.TestCase):
             return _Client()
         ''')
 
-    def _standin_hook(self, mode):
+    def _standin_run(self, mode):
         """The hook on a first prompt with a stand-in chromadb first on the path (the real store is never reached; the
         legacy collection name keeps the embedding service out of it)."""
         pkg = os.path.join(self.tmp, "standin-" + mode, "chromadb")
         os.makedirs(pkg)
         with open(os.path.join(pkg, "__init__.py"), "w") as fh:
             fh.write(self.STANDIN % mode)
-        p = self._hook("please show me the settings", PYTHONPATH=os.path.dirname(pkg), CORTEX_COLLECTION="claude_memories")
+        return self._hook("please show me the settings", PYTHONPATH=os.path.dirname(pkg),
+                          CORTEX_COLLECTION="claude_memories")
+
+    def _standin_hook(self, mode):
+        p = self._standin_run(mode)
         self.assertTrue(p.stdout.strip(), "the hook printed nothing")
         return json.loads(p.stdout)["hookSpecificOutput"]["additionalContext"]
 
@@ -278,6 +307,29 @@ class SettingsProgramTest(unittest.TestCase):
 
     def test_a_store_answer_of_an_odd_shape_still_shows_the_settings_line(self):
         self.assertIn("[cortex] Settings: group on, value-x", self._standin_hook("odd-shape"))
+
+    # ---- review round 4 ----
+    def test_a_memory_with_no_metadata_does_not_cost_the_first_prompt_its_context(self):
+        """Review round 4: the project scan read a memory's metadata unguarded, so one memory
+        saved without any cost the first prompt every other memory."""
+        ctx = self._standin_hook("no-meta")
+        self.assertIn("[cortex] Settings: group on, value-x", ctx)
+        self.assertIn("a rule kept for this test", ctx)
+
+    def test_an_unexpected_error_with_no_settings_line_to_show_is_not_hidden(self):
+        """Review round 4: with no settings program configured there is nothing to show instead, so the hook
+        fails as it did before the settings line existed (an empty answer with exit 0 hid the error)."""
+        self.configure("")
+        p = self._standin_run("odd-shape")
+        self.assertEqual(p.stdout.strip(), "")
+        self.assertNotEqual(p.returncode, 0)
+
+    def test_an_interrupt_on_the_first_prompt_is_not_turned_into_an_answer(self):
+        """Review round 4: an interrupt (KeyboardInterrupt) is a stop, not an error to show the settings
+        line for: the hook ends as interrupted, with no answer."""
+        p = self._standin_run("interrupt")
+        self.assertNotIn("Settings:", p.stdout)
+        self.assertNotEqual(p.returncode, 0)
 
     def test_show_runs_the_configured_program(self):
         os.environ["FAKE_OUT"] = "group.choice  value-x  global\n"
