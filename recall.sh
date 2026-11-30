@@ -206,8 +206,8 @@ if first_msg:
         _exit_with_settings_line()
 
     # Score every memory by relevance (lower = more relevant)
-    # Tier 0 (first in line; the budget still applies): user, feedback, preferences — behavioral rules; one tagged for
-    #        ANOTHER project only on a close match to the prompt (Step 2b)
+    # Tier 0 (first in line, but at most RULE_SHARE of the budget while tiers 1-2 wait, Step 4): user, feedback,
+    #        preferences — behavioral rules; one tagged for ANOTHER project only on a close match (Step 2b)
     # Tier 1 (high priority): project memories matching current project
     # Tier 2 (medium): references matching current project
     # Tier 3 (lower): global/untagged project+reference memories
@@ -315,19 +315,41 @@ if first_msg:
     tier_names = {0: "Profile & Rules", 1: "Project Context",
                   2: "Project References", 3: "Global Context", 4: "Other References"}
 
-    for score, mid, doc, meta, tier in candidates:
+    def _entry_text(mid, doc, meta):
         mtype = meta.get("type", "general")
         mproject = meta.get("project", "")
         proj_tag = f" [{mproject}]" if mproject and mtype in ("project", "reference") else ""
-        dist = sem_distances.get(mid, None)
-        relevance = f" ({100-int(dist*100)}%)" if dist is not None else ""
-
         summary = doc[:SUMMARY_LIMIT] + ("..." if len(doc) > SUMMARY_LIMIT else "")
-        entry = f"  [{type_labels.get(mtype, mtype)}] {mid}{proj_tag}: {summary}"
+        return f"  [{type_labels.get(mtype, mtype)}] {mid}{proj_tag}: {summary}"
+
+    def _header(tier):
+        return f"\n== {tier_names.get(tier, 'Other')} =="
+
+    # Rules (tier 0) take at most RULE_SHARE of the budget while the current project's context and references (tiers 1
+    # and 2) wait for the rest, so those load on the first prompt too (owner decision 2026-11-30); what they do not need
+    # goes back to the rules, and global and other references get what is left. Both sides count what the loop takes:
+    # entries and section headers, each with its newline. CORTEX_RECALL_RULE_SHARE sets the share (1 = no limit: the
+    # rules may take the whole budget); a value under 0.2, where the profile memories may not fit, means the default.
+    try:
+        RULE_SHARE = float(os.environ.get("CORTEX_RECALL_RULE_SHARE") or 0.6)
+    except ValueError:
+        RULE_SHARE = 0.6
+    if not 0.2 <= RULE_SHARE <= 1:       # below about 0.2 the profile memories themselves may not fit
+        RULE_SHARE = 0.6
+    _waiting = [c for c in candidates if c[4] in (1, 2)]
+    _others_need = (sum(len(_entry_text(c[1], c[2], c[3])) + 1 for c in _waiting)
+                    + sum(len(_header(t)) + 1 for t in {c[4] for c in _waiting}))
+    _rule_budget = budget - min(_others_need, int(budget * (1 - RULE_SHARE)))
+    _rules_used = len(_header(0)) + 1            # the rules' own header comes out of their share
+
+    for score, mid, doc, meta, tier in candidates:
+        entry = _entry_text(mid, doc, meta)
+        if tier == 0 and _rules_used + len(entry) + 1 > _rule_budget:
+            continue                 # the rules' share is full: the rest of the budget is kept for other memories
 
         # Add tier header
         if tier != current_tier:
-            header = f"\n== {tier_names.get(tier, 'Other')} =="
+            header = _header(tier)
             if budget - len(header) - len(entry) < 0:
                 break
             lines.append(header)
@@ -339,6 +361,8 @@ if first_msg:
 
         lines.append(entry)
         budget -= len(entry) + 1
+        if tier == 0:
+            _rules_used += len(entry) + 1
         included_ids.append(mid)
         included_count += 1
 
