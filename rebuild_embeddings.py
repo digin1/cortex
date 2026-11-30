@@ -88,7 +88,7 @@ def main():
     assert n == len(ids), f"count mismatch: {n} != {len(ids)}"
 
     # sanity query
-    r = target.query(query_texts=["EIDF ImagePullBackOff registry token fix"], n_results=1)
+    r = target.query(query_texts=["how to restart a service after a config change"], n_results=1)
     print("sanity query top:", r["ids"][0][0],
           f"({round((1-r['distances'][0][0])*100,1)}%)")
 

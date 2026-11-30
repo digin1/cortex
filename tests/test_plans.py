@@ -537,7 +537,7 @@ class PlanLogicTests(_IsolatedStore):
         self.assertNotIn("an old line", self._archived())
 
     def test_only_this_plans_own_marker_line_is_dropped(self):
-        # A summary whose first line merely starts like the marker is text, not the marker (Codex).
+        # A summary whose first line merely starts like the marker is text, not the marker.
         P.MAX_NOTES = 500
         P.create("Plan", plan_id="p")
         lookalike = "(Older notes moved to the shelf; ask Ana.)\nSUMMARY"

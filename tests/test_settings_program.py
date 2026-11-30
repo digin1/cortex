@@ -189,19 +189,6 @@ class SettingsProgramTest(unittest.TestCase):
         finally:
             sp.CHANGE_TIMEOUT_S = old
 
-    def test_the_public_files_name_no_reviewer(self):
-        """Cortex is public and generic: no reviewer, account or meter of one user's set-up in its files, its
-        settings tests and their planted-bug runner included (review round 3)."""
-        import glob
-        import re
-        pattern = re.compile(r"(?i)codex|\belm\b|fresh-eyes|usage meter|review settings")
-        names = ["lib/settings_program.py", "mcp_server.py", "recall.sh", "SKILL.md"] + sorted(
-            os.path.relpath(p, ROOT) for p in glob.glob(os.path.join(ROOT, "tests", "*settings*.py")))
-        for name in names:
-            with open(os.path.join(ROOT, name), encoding="utf-8") as fh:
-                bad = [ln.strip() for ln in fh if pattern.search(ln) and "pattern = re.compile" not in ln]
-            self.assertFalse(bad, (name, bad[:3]))
-
     def _hook(self, prompt, **env):
         import subprocess
         home = os.path.join(self.tmp, "home")

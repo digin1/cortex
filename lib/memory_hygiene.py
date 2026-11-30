@@ -33,15 +33,47 @@ RECALL_LOG = os.path.expanduser("~/.claude/.cortex_recall_log")
 ACTIVITY_FILE = os.path.expanduser("~/.claude/.cortex_activity")
 AUDIT_LOG = os.path.expanduser("~/.claude/.cortex_audit.jsonl")
 
-# Path patterns to extract from memory content
-PATH_REGEX = re.compile(r'(/(?:home|app|remote|colin|tmp|local|usr|dev|zqiu)[/\w.\-]+)')
+# Path patterns to extract from memory content: absolute paths under these common top-level folders, only where a path
+# starts (never a folder inside a longer path, a web address or a ~/ or ${HOME}/ path, which would be checked as a path
+# of its own)
+PATH_REGEX = re.compile(r'(?<![\w.\-/~}])(/(?:home|app|tmp|local|usr|dev)[/\w.\-]+)')
 
-# NAS paths that may not be mounted — skip validation for these
-NAS_PREFIXES = ("/remote/", "/colin/")
+# Folders the path check never looks in: container-internal ones, plus every folder the user lists as hygiene_skip_paths
+# in the cortex config (network mounts that may be absent, or folders that must not be read)
+BUILTIN_SKIP = ("/app", "/dev")
+SKIP_KEY = "hygiene_skip_paths"
 
 
 def get_collection():
     return _get_collection()
+
+
+def _config_path():
+    return os.environ.get("CORTEX_CONFIG") or os.path.expanduser("~/.claude/.cortex_config")   # as settings_program's
+
+
+def skip_folders():
+    """(the folders never to look in, None), or (None, why the path check cannot run). A missing config adds none; a
+    config or list that cannot be read stops the check, since the folders it must not look in are then unknown."""
+    path = _config_path()
+    try:
+        with open(path) as fh:
+            data = json.load(fh)
+    except FileNotFoundError:
+        data = {}
+    except (OSError, ValueError):
+        return None, "the cortex config %s could not be read" % path
+    if not isinstance(data, dict):
+        return None, "the cortex config %s is not a JSON object" % path
+    value = data.get(SKIP_KEY, [])
+    if not isinstance(value, list) or not all(isinstance(v, str) and v.startswith("/") and v == v.strip()
+                                              for v in value):
+        return None, "%s in %s is not a list of absolute folders" % (SKIP_KEY, path)
+    return BUILTIN_SKIP + tuple("/" + os.path.normpath(v).lstrip("/") for v in value), None   # normpath keeps "//x"
+
+
+def _in_folder(path, folders):
+    return any(path == f or path.startswith(f.rstrip("/") + "/") for f in folders)
 
 
 def get_all_memories(col):
@@ -303,13 +335,21 @@ def phase_llm_dedup(col, memories):
 # ================================================================
 # Phase 2: Path Validation
 # ================================================================
-def phase_path_validation(col, memories):
+def phase_path_validation(col, memories, summary=None):
     """Check file paths mentioned in memories and flag broken ones.
 
-    Skips NAS paths (/remote/, /colin/) since they may not be mounted.
+    Never looks in a folder skip_folders() names (a '..' cannot reach one: each path is normalised first), and checks
+    nothing when that list cannot be read (the reason goes into summary). A symlink under a checked folder is still
+    followed.
     Adds 'stale_path' to tags and 'stale_paths' to metadata for broken paths.
     NEVER deletes — just flags for awareness.
     """
+    folders, why = skip_folders()
+    if why:
+        if summary is not None:
+            summary["path_check_skipped"] = why
+        print(f"[hygiene] path check skipped: {why}")
+        return 0
     flagged = 0
 
     for mem in memories:
@@ -324,11 +364,8 @@ def phase_path_validation(col, memories):
 
         broken = []
         for path in paths:
-            # Skip NAS paths — they require network mounts
-            if any(path.startswith(p) for p in NAS_PREFIXES):
-                continue
-            # Skip container-internal paths
-            if path.startswith("/app/") or path.startswith("/dev/"):
+            path = os.path.normpath(path)        # so a '..' cannot lead into a skipped folder
+            if _in_folder(path, folders):
                 continue
             # Check if the path exists on local filesystem
             if not os.path.exists(path):
@@ -644,7 +681,7 @@ def run_hygiene():
                     if m["metadata"].get("type") != "agent_eval"]
 
     # Phase 2: Path validation
-    flagged = phase_path_validation(col, memories)
+    flagged = phase_path_validation(col, memories, summary)
     summary["stale_paths_flagged"] = flagged
 
     # Phase 3: Recall tracking

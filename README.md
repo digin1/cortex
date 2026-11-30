@@ -594,7 +594,7 @@ The hygiene system runs daily on `SessionStart` (async) with 4 phases:
 Finds memory pairs with cosine distance < 0.35 within the same type. Keeps the longer/more detailed version, merges tags, records `merged_from` metadata.
 
 ### Phase 2: Path Validation
-Extracts file paths from memory content and checks if they still exist on the filesystem. Flags broken paths with `stale_path` tag. Skips NAS mounts (`/remote/`) and container paths (`/app/`). **Never deletes** — only flags.
+Extracts file paths from memory content and checks if they still exist on the filesystem. Flags broken paths with `stale_path` tag. It reads only paths that start with `/home`, `/tmp`, `/usr` or `/local` (list a folder under those, or one a `..` could reach, in `hygiene_skip_paths`). Never looks in container paths (`/app/`, `/dev/`) or in any folder listed as `hygiene_skip_paths` in `~/.claude/.cortex_config` (network mounts that may be absent, or folders that must not be read); a `..` in a path cannot reach one (a symlink in a checked folder that points into one is still followed), and if that list cannot be read the check is skipped and says why. **Never deletes** — only flags.
 
 ### Phase 3: Recall Tracking
 Reads the recall log (`~/.claude/.cortex_recall_log`) and updates each memory's `last_recalled` timestamp and `recall_count`. This data informs future hygiene decisions.
