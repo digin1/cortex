@@ -53,6 +53,7 @@ Rules:
 - feedback: user corrections, preferences, workflow rules
 - project: technical decisions, architecture choices, deployment notes, bug root causes
 - reference: file paths, URLs, credentials locations, service endpoints
+- project field: "PROJECT_PLACEHOLDER" for an item about this project only; "global" for a feedback rule that applies in any project (a rule tagged for one project loads on another project's first prompt only on a close match)
 - Skip: routine work, code that's in git, things already obvious from the codebase
 - Max 5 items. If nothing worth remembering, return empty array: []
 - Content should be self-contained — understandable without this conversation

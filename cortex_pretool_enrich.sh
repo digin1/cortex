@@ -1,6 +1,7 @@
 #!/bin/bash
 # PreToolUse hook: enrich cortex operations with project context + audit trail
-# For memory_store/update: auto-detect project from cwd, inject via updatedInput
+# For memory_store/plan_create: auto-detect project from cwd, inject via updatedInput (never memory_update: an empty
+# project there means "keep the memory's own", and filling it in would re-tag the memory)
 # For ALL cortex tools: log operation to audit trail
 
 INPUT=$(cat)
@@ -63,9 +64,9 @@ except Exception:
     pass
 
 # ================================================================
-# Enrich: auto-detect project for store/update if not set
+# Enrich: auto-detect project for store/plan_create if not set
 # ================================================================
-if tool_short in ("memory_store", "memory_update", "plan_create"):
+if tool_short in ("memory_store", "plan_create"):
     current_project = tool_input.get("project", "")
 
     if not current_project:

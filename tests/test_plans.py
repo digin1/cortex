@@ -887,6 +887,11 @@ class EnrichHookTests(unittest.TestCase):
         self.assertEqual(self._run("memory_store", {"content": "c"},
                                    os.path.join(self.repo, "src", "billing")), "billing")
 
+    def test_memory_update_is_never_given_a_project(self):
+        """An empty project on memory_update means "keep the memory's own": filling it in from the cwd would re-tag
+        a global rule to this folder, and a rule tagged for one project is gated on other projects' first prompts."""
+        self.assertIsNone(self._run("memory_update", {"memory_id": "m", "content": "c"}, self.repo))
+
     def test_plan_id_is_logged(self):
         self._run("plan_check", {"plan_id": "plan_x", "items": "1"}, self.repo)
         with open(self.log) as f:

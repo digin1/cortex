@@ -379,7 +379,7 @@ Session Start
   ├── skill_discover.sh   → detect tech stack + generate skill commands (async, weekly)
 Every Message
   └── recall.sh           → inject relevant memories into Claude's context
-                            First message: comprehensive project load (all memories)
+                            First message: project-aware load (rules, project context, references)
                             Subsequent: targeted semantic search
 
 Agent Spawned
@@ -406,15 +406,17 @@ On the first message of every session, cortex detects your project from `cwd` an
 
 | Category | What's loaded | Why |
 |---|---|---|
-| User profile | Always | Who you are, how you work |
-| Feedback | Always (all projects) | Cross-project rules and preferences |
-| Project context | Matching project + global | Architecture, decisions, gotchas |
-| References | All (always included) | File paths, commands, endpoints |
-| Semantic matches | From your first prompt | Cross-project hits |
+| User profile, feedback, preferences | Candidates on every first prompt: untagged, `global` and current-project ones always; another project's only on a close match (cosine distance under 0.40, or 0.48 for a "remember" prompt) | Who you are, how you work, the rules |
+| Project context | Matching project + global, as the budget allows | Architecture, decisions, gotchas |
+| References | Current project's, then global, then other projects', as the budget allows | File paths, commands, endpoints |
 
-Subsequent messages use targeted semantic search with relaxed thresholds. "Remember" queries (containing keywords like "recall", "do you know", "last time") get **boosted thresholds** (0.75-0.85 vs 0.6-0.7) and more results (12 vs 8).
+Memories fill a budget of about 13,300 characters in tier order (rules, project context, project references, global, other references). Within a tier the closest to the prompt come first, except that profile memories (type `user`) always open the rules tier, so who you are loads on every first prompt. The `Showing N/M memories` line says how many did not fit. With many rule memories the later tiers may not appear.
 
-First-message content uses **progressive disclosure** — summaries are truncated to 250 chars to save tokens. Claude can fetch full content via `mcp__cortex__memory_search` when needed.
+Tag a rule that applies in every project `global`: one tagged for a project is held back from other projects' first prompts unless it matches closely, and the context says how many were held back. `CORTEX_RECALL_SCOPE_RULES=0` turns this off, and ranks rules as before.
+
+Subsequent messages use targeted semantic search (dense + keyword, then a reranker), with a stricter gate for another project's memories. "Remember" queries (containing keywords like "recall", "do you know", "last time") get looser gates and more results (10 vs 5).
+
+First-message content uses **progressive disclosure** — summaries are truncated to 600 chars to save tokens. Claude can fetch full content via `mcp__cortex__memory_search` when needed.
 
 ### Silent Context Injection
 

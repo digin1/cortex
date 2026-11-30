@@ -113,7 +113,9 @@ instructions.append(
     "Types: feedback (user corrections/preferences), project (decisions/architecture), "
     "reference (external resources/configs), user (role/expertise). "
     "Use descriptive memory_id (e.g., feedback_no_mocks), add relevant tags, "
-    f"set project=\"{project_name}\". Skip anything already stored or derivable from code. "
+    f"set project=\"{project_name}\" for an item about this project only, and project=\"global\" for a user item "
+    "or a rule that applies in any project (a rule tagged for one project loads on another project's first prompt "
+    "only on a close match). Skip anything already stored or derivable from code. "
     "Max 5 learnings."
 )
 

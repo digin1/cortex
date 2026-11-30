@@ -5,7 +5,8 @@
 #
 # Two modes:
 #   FIRST MESSAGE  — comprehensive project-aware context load
-#                    (all user/feedback + project-specific + global memories)
+#                    (user/feedback/preferences — another project's only on a close
+#                    match — + project-specific + global memories)
 #   SUBSEQUENT     — targeted semantic search with project boost
 
 INPUT=$(cat)
@@ -205,12 +206,13 @@ if first_msg:
         _exit_with_settings_line()
 
     # Score every memory by relevance (lower = more relevant)
-    # Tier 0 (always include): user, feedback — behavioral rules
+    # Tier 0 (first in line; the budget still applies): user, feedback, preferences — behavioral rules; one tagged for
+    #        ANOTHER project only on a close match to the prompt (Step 2b)
     # Tier 1 (high priority): project memories matching current project
     # Tier 2 (medium): references matching current project
     # Tier 3 (lower): global/untagged project+reference memories
     # Tier 4 (lowest): cross-project memories
-    # Within each tier, sort by semantic distance to prompt
+    # Within each tier, sort by semantic distance to prompt (tier 0: type user first)
 
     candidates = []  # [(score, mid, doc, meta, tier)]
 
@@ -225,7 +227,7 @@ if first_msg:
             continue
 
         if mtype in ("user", "feedback", "preferences"):
-            candidates.append((0, mid, doc, meta, 0))  # tier 0: always
+            candidates.append((0, mid, doc, meta, 0))  # tier 0: always, unless tagged for another project (Step 2b)
         elif mtype == "project" and (mproject in matched_projects):
             candidates.append((1, mid, doc, meta, 1))  # tier 1: current project
         elif mtype == "reference" and (mproject in matched_projects):
@@ -246,11 +248,56 @@ if first_msg:
         except:
             pass
 
-    # ── Step 3: Sort by (tier, semantic_distance) ──
+    # ── Step 2b: a rule memory tagged for another project comes in only on a close match ──
+    # Owner decision 2026-11-29: untagged, "global" and current-project rule memories stay always-included; one tagged
+    # for another project must be within this cosine distance of the prompt (the gate later prompts apply to another
+    # project's memories when the reranker is unavailable). Its distance comes from a query of rule memories alone, so
+    # project and reference memories cannot crowd it out of the hits; with no distance at all it is left out.
+    # CORTEX_RECALL_SCOPE_RULES=0 turns the gate off: every rule memory on the first prompt, as before.
+    _other_project_rule_max = 0.48 if is_remember_query else 0.40
+
+    def _other_projects_rule(item):
+        _score, _mid, _doc, meta, tier = item
+        mproject = meta.get("project", "") or ""
+        return tier == 0 and mproject not in ("", "global") and mproject not in matched_projects
+
+    _held_back = 0
+    _rule_distances = {}             # the rule-only query's distances: the gate below, and the ranking in Step 3
+    _scope_rules = os.environ.get("CORTEX_RECALL_SCOPE_RULES", "1") != "0"     # off: rules gated and ranked as before
+    _n_rules = sum(1 for c in candidates if c[4] == 0)
+    if _scope_rules and _n_rules:
+        try:
+            _r = col.query(query_texts=[user_prompt[:400]], n_results=_n_rules,
+                           where={"type": {"$in": ["user", "feedback", "preferences"]}}, include=["distances"])
+            for _i, _rid in enumerate(_r["ids"][0]):
+                _rule_distances[_rid] = _r["distances"][0][_i]
+        except Exception:
+            pass                     # no distances of its own: fall back to the general query's, if it has any
+
+    if _scope_rules and any(_other_projects_rule(c) for c in candidates):
+        def _rule_in_scope(item):
+            if not _other_projects_rule(item):
+                return True
+            dist = _rule_distances.get(item[1], sem_distances.get(item[1]))
+            return dist is not None and dist < _other_project_rule_max
+
+        _before = len(candidates)
+        candidates = [c for c in candidates if _rule_in_scope(c)]
+        _held_back = _before - len(candidates)
+
+    # A rule the general query's top hits missed is ranked (and its relevance shown) by its rule-only distance: both
+    # queries embed the same prompt text against the same collection, so the distances are on one scale. Without this
+    # a rule let in above sorts at the default 0.99 behind every unranked rule, and the budget cuts it.
+    for _rid, _rdist in _rule_distances.items():
+        sem_distances.setdefault(_rid, _rdist)
+
+    # ── Step 3: Sort by (tier, profile first in tier 0, semantic_distance) ──
     def sort_key(item):
         score, mid, doc, meta, tier = item
         dist = sem_distances.get(mid, 0.99)  # default: low relevance
-        return (tier, dist)
+        # profile memories (type user) lead tier 0, so who the owner is loads on every first prompt whatever it is about
+        lead = 0 if tier == 0 and meta.get("type") == "user" else 1
+        return (tier, lead, dist)
 
     candidates.sort(key=sort_key)
 
@@ -342,6 +389,10 @@ if first_msg:
     skipped = len(candidates) - included_count
     if skipped > 0:
         lines.append(f"\n[cortex] Showing {included_count}/{included_count + skipped} memories (ranked by relevance). Use mcp__cortex__memory_search for more.")
+    if _held_back:
+        _what = ("1 rule memory tagged for another project was held back (it loads on a close match)" if _held_back == 1
+                 else f"{_held_back} rule memories tagged for other projects were held back (each loads on a close match)")
+        lines.append(f"\n[cortex] {_what}. Use mcp__cortex__memory_search to find one.")
 
     if not (included_count > 0 or agent_lines):
         _exit_with_settings_line()           # nothing else to show: the settings line alone
