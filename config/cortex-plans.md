@@ -171,8 +171,11 @@ past too.
 - **Items**: concrete, checkable steps, one per line (≤500 chars). Detail belongs in a
   memory — put its id in `links=`.
 - **Scope**: leave `project` empty and the cortex PreToolUse hook fills in the current
-  repo's name, so the plan surfaces only in that repo. Pass `project="global"` only for
-  work that genuinely belongs everywhere.
+  repo's name, so the plan surfaces only in that repo. Outside a repo it uses the nearest
+  usable folder name, never the home folder or anything above it; in the home folder, or
+  in a repo whose name can't be used (such as `~/.claude` when it is a repo), the plan
+  stays global. The reply's `scope:` shows which. Pass
+  `project="global"` only for work that genuinely belongs everywhere.
 - **A timed step inside a plan** → a reminder with `links="<plan_id>"`. Plans have no
   due dates on purpose.
 

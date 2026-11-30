@@ -45,7 +45,7 @@
       "Persistent agent memory across sessions",
       "Memory hygiene: dedup, path validation, consolidation",
       "MCP Resources for @memory:// references",
-      "PreToolUse enrichment: auto-tag project + audit trail",
+      "PreToolUse enrichment: a plan's repo + ops log",
       "SubagentStart context injection into spawned agents",
       "Remember-keyword detection with boosted recall thresholds",
       "Progressive disclosure: 250-char summaries with on-demand full content",
@@ -259,8 +259,8 @@
       </div>
       <div class="feature">
         <div class="icon">🏷️</div>
-        <h3>Auto Project Tagging</h3>
-        <p>PreToolUse hook detects project from working directory and auto-tags every memory_store call. No manual project scoping needed.</p>
+        <h3>Plan Project Tagging</h3>
+        <p>A plan created with no project gets the current repo's name from the PreToolUse hook, so it surfaces only there. Memories are never re-tagged: an empty project means global.</p>
       </div>
       <div class="feature">
         <div class="icon">📋</div>
@@ -300,7 +300,7 @@
   <span class="arrow">└──</span> <span class="new">post_compact_save.sh</span> extract from compressed summary
 
 <span class="step">Every cortex Tool Call</span>
-  <span class="arrow">└──</span> <span class="new">cortex_pretool_enrich.sh</span>  auto-tag project + audit
+  <span class="arrow">└──</span> <span class="new">cortex_pretool_enrich.sh</span>  plan's repo + ops log
 
 <span class="step">Session Paused</span>
   <span class="arrow">├──</span> <span class="new">learn.sh</span>             block stop + save learnings via decision:block
@@ -320,7 +320,7 @@
           </thead>
           <tbody>
             <tr><td>UserPromptSubmit</td><td>recall.sh</td><td>Smart recall with keyword boost + progressive disclosure</td></tr>
-            <tr><td>PreToolUse</td><td>cortex_pretool_enrich.sh</td><td>Auto-tag project + audit log for cortex ops</td></tr>
+            <tr><td>PreToolUse</td><td>cortex_pretool_enrich.sh</td><td>Fill in a new plan's repo + log every cortex call</td></tr>
             <tr><td>PostToolUse(Agent)</td><td>agent_track.sh</td><td>Track agent spawns in usage ledger</td></tr>
             <tr><td>SubagentStart</td><td>agent_context_inject.sh</td><td>Inject domain memories into spawned agents</td></tr>
             <tr><td>PreCompact</td><td>compact_save.sh</td><td>Extract memories + create/evaluate agents</td></tr>

@@ -945,7 +945,10 @@ def plan_create(title: str, items: str = "", goal: str = "", project: str = "",
                not imported. Without checkboxes, each bullet or plain line is an item.
         goal: what "done" means and why — written for a stranger in three weeks
         project: the repo it belongs to (surfaces only there). Leave empty to let the
-                 cortex PreToolUse hook fill in the current repo; "global" = everywhere.
+                 cortex PreToolUse hook fill in the current repo (outside a repo, the nearest
+                 usable folder name, never the home folder or above it; in the home folder,
+                 or a repo whose name can't be used, it stays global: the reply's scope shows
+                 which); "global" = everywhere.
         status: "active" (being worked now) or "future" (parked backlog)
         tags: comma-separated
         links: related memory / reminder ids, comma-separated

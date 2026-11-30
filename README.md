@@ -161,7 +161,7 @@ Add the following to your `~/.claude/settings.json` (merge with any existing set
     ],
     "PreToolUse": [
       {
-        "matcher": "mcp__cortex",
+        "matcher": "mcp__cortex__.*",
         "hooks": [
           {
             "type": "command",
@@ -397,7 +397,7 @@ Session Ended
   └── session_end_cleanup.sh → save session summary, clean temp files
 
 Every cortex Tool Call
-  └── cortex_pretool_enrich.sh → auto-tag project from cwd, log to audit trail
+  └── cortex_pretool_enrich.sh → plan_create with no project gets the repo's name; every call logged
 ```
 
 ### Project-Aware First-Message Recall
@@ -506,7 +506,7 @@ Unlike the automatic path (which uses LLM knowledge only), the manual command us
 | `UserPromptSubmit` | `recall.sh` | Sync | Inject memories into Claude's context |
 | `UserPromptSubmit` | `reminders.sh` | Sync | Surface due + subject-matched reminders |
 | `UserPromptSubmit` | `plans.sh` | Sync | Surface active + subject-matched plans |
-| `PreToolUse` | `cortex_pretool_enrich.sh` | Sync | Auto-tag project + audit log for cortex ops |
+| `PreToolUse` | `cortex_pretool_enrich.sh` | Sync | Fill in a new plan's repo + log every cortex call (approves nothing else) |
 | `PostToolUse(Agent)` | `agent_track.sh` | Sync | Track agent spawns in usage ledger |
 | `SubagentStart` | `agent_context_inject.sh` | Sync | Inject domain memories into spawned agents |
 | `PreCompact` | `compact_save.sh` | Sync | Extract memories + create/evaluate agents |
@@ -524,7 +524,7 @@ These scripts are included but not configured in the default `settings.json`. Ad
 
 | Hook Event | Script | What It Does |
 |---|---|---|
-| `PreToolUse(Bash)` | `bash_guard.sh` | Block dangerous/destructive shell commands (rm -rf /, dd, etc.) |
+| `PreToolUse(Bash)` | `bash_guard.sh` | Block dangerous/destructive shell commands (recursive deletes of system paths, raw disk writes, etc.) |
 | `PreCompact` | `compact_guide.sh` | Inject compaction guidance so Claude preserves modified files and user decisions |
 | `PostToolUse(Edit,Write)` | `edit_track.sh` | Track which files were modified during the session |
 
@@ -790,7 +790,7 @@ plan_update(plan_id="plan_migrate_auth_to_oidc", note="reporting blocked on IdP 
 │   ├── recall.sh                  # UserPromptSubmit: project-aware context injection
 │   ├── reminders.sh               # UserPromptSubmit: due + subject-matched reminders
 │   ├── plans.sh                   # UserPromptSubmit: active + subject-matched plans
-│   ├── cortex_pretool_enrich.sh     # PreToolUse: auto-tag project + audit
+│   ├── cortex_pretool_enrich.sh     # PreToolUse: plan's repo + ops log
 │   ├── agent_context_inject.sh    # SubagentStart: inject domain memories into agents
 │   ├── compact_save.sh            # PreCompact: extract memories + fleet management
 │   ├── agent_bootstrap.sh         # SessionStart: create agents from cortex knowledge
@@ -873,7 +873,7 @@ Project-level agents live at `<project>/.claude/agents/*.md` with `memory: proje
 | **Daily cooldowns** | Bootstrap + hygiene run max once per project per day |
 | **Weekly cooldowns** | Skill discovery runs max once per project per week |
 | **Operation logging** | Every cortex tool call logged via PreToolUse hook |
-| **Auto project tagging** | PreToolUse enriches memory_store with project from cwd |
+| **Plan project tagging** | PreToolUse gives a plan created with no project the current repo's name (memories are never re-tagged: an empty project there means global) |
 | **Process locks** | learn.sh and cleanup.sh use file locks to prevent concurrent runs |
 | **Ops log rotation** | `.cortex_ops_log.jsonl` rotated at 500KB |
 | **Safe JSON encoding** | Session end cleanup escapes content to prevent injection |

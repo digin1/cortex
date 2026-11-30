@@ -247,7 +247,7 @@ cortex_hooks = {
         # user recall or reminders. Hooks on one event run in parallel.
         {'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/plans.sh 2>/dev/null', 'statusMessage': 'Checking plans...'}]},
     ],
-    'PreToolUse': [{'matcher': 'mcp__cortex', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/cortex_pretool_enrich.sh 2>/dev/null', 'statusMessage': 'Enriching cortex operation...'}]}],
+    'PreToolUse': [{'matcher': 'mcp__cortex__.*', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/cortex_pretool_enrich.sh 2>/dev/null', 'statusMessage': 'Enriching cortex operation...'}]}],
     'PostToolUse': [{'matcher': 'Agent', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/agent_track.sh 2>/dev/null', 'statusMessage': 'Tracking agent usage...'}]}],
     'PreCompact': [{'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/compact_save.sh 2>/dev/null', 'statusMessage': 'Extracting learnings + managing agent fleet...'}]}],
     'SubagentStart': [{'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/agent_context_inject.sh 2>/dev/null', 'statusMessage': 'Injecting cortex context into agent...'}]}],
@@ -282,6 +282,14 @@ for event in list(existing_hooks):
         existing_hooks[event] = kept
     elif existing_hooks[event]:
         del existing_hooks[event]
+
+# Earlier versions gave the enrich hook the matcher mcp__cortex, which matches no tool (a matcher of
+# letters and underscores only must equal the whole tool name), so it never ran. The merge below
+# keys on the command and would keep that matcher: correct it here.
+for group in existing_hooks.get('PreToolUse', []):
+    if group.get('matcher') == 'mcp__cortex' and any(
+            'cortex_pretool_enrich.sh' in h.get('command', '') for h in group.get('hooks', [])):
+        group['matcher'] = 'mcp__cortex__.*'
 
 for event, hook_list in cortex_hooks.items():
     if event not in existing_hooks:
