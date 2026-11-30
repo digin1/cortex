@@ -42,6 +42,10 @@ FAKE = textwrap.dedent('''\
     time.sleep(float(os.environ.get("FAKE_SLEEP", "0")))
     sys.stdout.write(os.environ.get("FAKE_OUT", "done\\n"))
     sys.stderr.write(os.environ.get("FAKE_ERR", ""))
+    if os.environ.get("FAKE_BAD_BYTES"):          # a byte that is not text, after the answer, on stdout or stderr
+        sys.stdout.flush()
+        sys.stderr.flush()
+        getattr(sys, os.environ["FAKE_BAD_BYTES"]).buffer.write(b"more \\xff\\n")
     sys.exit(int(os.environ.get("FAKE_RC", "0")))
 ''')
 
@@ -56,7 +60,7 @@ class SettingsProgramTest(unittest.TestCase):
         self.record = os.path.join(self.tmp, "record.json")
         self.config = os.path.join(self.tmp, "cortex_config.json")
         fakes = ("FAKE_SLEEP", "FAKE_OUT", "FAKE_ERR", "FAKE_RC", "FAKE_IGNORE_TERM", "FAKE_CHILD", "FAKE_CHILD_IO",
-                 "FAKE_CHILD_SETSID", "FAKE_TERM_BAD_BYTES")
+                 "FAKE_CHILD_SETSID", "FAKE_TERM_BAD_BYTES", "FAKE_BAD_BYTES")
         self.saved = {k: os.environ.get(k) for k in ("CORTEX_CONFIG", "FAKE_RECORD") + fakes}
         os.environ.update(CORTEX_CONFIG=self.config, FAKE_RECORD=self.record)
         for k in fakes:
@@ -400,6 +404,15 @@ class SettingsProgramTest(unittest.TestCase):
 
 
     # ---- review round 1 (2026-11-29) ----
+
+    def test_a_byte_that_is_not_text_does_not_cost_the_first_prompt_its_settings_line(self):
+        """Review round 5: the summary was read as strict text, so one stray byte on stdout or stderr lost the line."""
+        self.configure(self.prog)
+        os.environ["FAKE_OUT"] = "group on, value-x\n"
+        for where in ("stdout", "stderr"):
+            with self.subTest(where=where):
+                os.environ["FAKE_BAD_BYTES"] = where
+                self.assertIn("group on, value-x", sp.first_prompt_line() or "")
 
     def test_the_first_prompt_line_is_the_summary_with_how_to_use_it(self):
         os.environ["FAKE_OUT"] = "Settings: group on, value-x\n"

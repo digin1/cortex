@@ -168,6 +168,7 @@ def summary(cwd=None):
         return None
     try:
         r = subprocess.run([prog, "--summary"], capture_output=True, text=True, timeout=SUMMARY_TIMEOUT_S,
+                           errors="replace",   # a stray byte never costs the first prompt its line (review round 5)
                            stdin=subprocess.DEVNULL, cwd=cwd)
     except (subprocess.TimeoutExpired, OSError):
         return None
