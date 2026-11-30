@@ -9,9 +9,9 @@
 #                    match — + project-specific + global memories)
 #   SUBSEQUENT     — targeted semantic search with project boost
 
-INPUT=$(cat)
-
-/usr/bin/python3 -W ignore - "$INPUT" 2>/dev/null <<'PYEOF'
+# The hook's input comes in on fd 3, not as an argument: a long pasted prompt could pass the per-argument size limit
+# and stop Python from starting at all. The heredoc on stdin is the program.
+/usr/bin/python3 -W ignore - 3<&0 2>/dev/null <<'PYEOF'
 import sys, json, os, time, warnings
 warnings.filterwarnings("ignore")
 os.environ["ONNXRUNTIME_DISABLE_TELEMETRY"] = "1"
@@ -38,7 +38,11 @@ finally:
 
 ACTIVITY_FILE = os.path.expanduser("~/.claude/.cortex_activity")
 
-raw = sys.argv[1] if len(sys.argv) > 1 else ""
+try:
+    with os.fdopen(3, "r", encoding="utf-8", errors="replace") as _hook_input:
+        raw = _hook_input.read()
+except Exception:
+    raw = ""
 
 # Parse hook input
 try:
@@ -137,7 +141,8 @@ if len(user_prompt.strip()) < 5:
 try:
     from chroma_client import get_client, get_collection
     col = get_collection()
-    if col.count() == 0:
+    # An empty store ends a later prompt here; a first prompt goes on, for the agent and skill inventory
+    if not first_msg and col.count() == 0:
         _exit_with_settings_line()
 except Exception:
     _exit_with_settings_line()
@@ -146,20 +151,30 @@ except Exception:
 # ================================================================
 # Detect project(s) from working directory
 # ================================================================
-def detect_projects(cwd):
-    """Match cwd path components against known cortex project names."""
+def detect_projects(cwd, metadatas, whole_folders=False):
+    """Known cortex project names (from these memories' metadata) that match cwd.
+
+    whole_folders (the first prompt): a whole folder of cwd, or the name of the repo cwd is in (the main checkout's for
+    a linked worktree), in any case, by lib/plan_scope.py as plans.sh matches plans. A substring no longer counts there:
+    a project "api" would claim ".../rapid-api-docs". Otherwise (later prompts' boost): a substring of cwd."""
     if not cwd:
         return set()
 
-    # Get all unique project names from DB
-    all_data = col.get(include=["metadatas"])
     known_projects = set()
-    for m in all_data["metadatas"]:
+    for m in metadatas:
         p = (m or {}).get("project", "")          # a memory saved with no metadata (the store allows it)
         if p and p != "global":
             known_projects.add(p)
 
-    # Match: any known project name that appears as a path component
+    if whole_folders:
+        from plan_scope import folder_names, repo_name          # repo_name never raises
+        parts = folder_names(cwd)
+        name = repo_name(cwd)
+        if name:
+            parts.add(name.lower())
+        return {proj for proj in known_projects if proj.lower() in parts}
+
+    # Match: any known project name that appears in the cwd
     cwd_lower = cwd.lower()
     matched = set()
     for proj in known_projects:
@@ -169,10 +184,14 @@ def detect_projects(cwd):
     return matched
 
 
-try:
-    matched_projects = detect_projects(cwd)
-except Exception:
-    _exit_with_settings_line()
+# A later prompt reads the projects here; a first prompt reads them from the same read as its memories (Step 1), so a
+# memory stored in between can't be a candidate whose project was never seen
+matched_projects = set()
+if not first_msg:
+    try:
+        matched_projects = detect_projects(cwd, col.get(include=["metadatas"])["metadatas"])
+    except Exception:
+        _exit_with_settings_line()
 
 # Detect "remember" intent globally — applies to both first and subsequent messages
 remember_keywords = ["remember", "recall", "do you know", "have you seen",
@@ -195,13 +214,17 @@ if first_msg:
         sys.__excepthook__(kind, value, tb)
     sys.excepthook = _settings_line_on_error
 
-    MAX_OUTPUT = 16000  # total output cap (memories + inventory + JSON); raised with SUMMARY_LIMIT so breadth is kept
-    INVENTORY_RESERVE = 2500  # reserve for agent/skill/doc inventory
+    # Claude Code replaces a hook's additionalContext over 10,000 characters by a file path and a 2,000-character
+    # preview, so the whole context (title, memories, inventory, settings line, notices) is kept under this, with a
+    # margin. 16,000 before 2026-11-30, when most of a first prompt's memories never reached the model.
+    CONTEXT_LIMIT = 9500
+    INVENTORY_RESERVE = 2500  # at most this much of it for the agent and skill inventory
     SUMMARY_LIMIT = 600  # 150 was cutting decision-critical clauses out of previews (2026-08-19)
 
     # ── Step 1: Collect all candidate memories with relevance scores ──
     try:
         all_data = col.get(include=["documents", "metadatas"])
+        matched_projects = detect_projects(cwd, all_data["metadatas"], whole_folders=True)
     except Exception:
         _exit_with_settings_line()
 
@@ -239,7 +262,7 @@ if first_msg:
 
     # ── Step 2: Get semantic scores for prompt-based ranking within tiers ──
     sem_distances = {}
-    if len(user_prompt) >= 3:
+    if candidates and len(user_prompt) >= 3:
         try:
             n_query = min(col.count(), 30 if is_remember_query else 20)
             sem_results = col.query(query_texts=[user_prompt[:400]], n_results=n_query)
@@ -256,10 +279,14 @@ if first_msg:
     # CORTEX_RECALL_SCOPE_RULES=0 turns the gate off: every rule memory on the first prompt, as before.
     _other_project_rule_max = 0.48 if is_remember_query else 0.40
 
+    # "This project" is matched_projects: on the first prompt a whole folder of the cwd or the repo's own name, any
+    # case (detect_projects), the same definition that picks the title and the project tiers.
+    _matched_lower = {p.lower() for p in matched_projects}
+
     def _other_projects_rule(item):
         _score, _mid, _doc, meta, tier = item
         mproject = meta.get("project", "") or ""
-        return tier == 0 and mproject not in ("", "global") and mproject not in matched_projects
+        return tier == 0 and mproject not in ("", "global") and mproject.lower() not in _matched_lower
 
     _held_back = 0
     _rule_distances = {}             # the rule-only query's distances: the gate below, and the ranking in Step 3
@@ -301,16 +328,17 @@ if first_msg:
 
     candidates.sort(key=sort_key)
 
-    # ── Step 4: Fill output budget greedily ──
+    # ── Step 4: Fill the context within CONTEXT_LIMIT ──
+    # Every length is counted the way the host counts (a JavaScript string's length: UTF-16 units), each line with
+    # its newline.
+    def _cost(text):
+        return len(text.encode("utf-16-le", "surrogatepass")) // 2 + 1
+
     proj_label = ', '.join(sorted(matched_projects)) if matched_projects else "unknown"
-    lines = [f"[cortex] Session context for: {proj_label}"]
+    title = f"[cortex] Session context for: {proj_label[:200]}"
 
     type_labels = {"user": "user", "feedback": "rule", "preferences": "pref",
                    "project": "proj", "reference": "ref"}
-    budget = MAX_OUTPUT - INVENTORY_RESERVE - 200  # reserve for inventory + header
-    included_ids = []
-    included_count = 0
-    current_tier = -1
 
     tier_names = {0: "Profile & Rules", 1: "Project Context",
                   2: "Project References", 3: "Global Context", 4: "Other References"}
@@ -325,48 +353,8 @@ if first_msg:
     def _header(tier):
         return f"\n== {tier_names.get(tier, 'Other')} =="
 
-    # Rules (tier 0) take at most RULE_SHARE of the budget while the current project's context and references (tiers 1
-    # and 2) wait for the rest, so those load on the first prompt too (owner decision 2026-11-30); what they do not need
-    # goes back to the rules, and global and other references get what is left. Both sides count what the loop takes:
-    # entries and section headers, each with its newline. CORTEX_RECALL_RULE_SHARE sets the share (1 = no limit: the
-    # rules may take the whole budget); a value under 0.2, where the profile memories may not fit, means the default.
-    try:
-        RULE_SHARE = float(os.environ.get("CORTEX_RECALL_RULE_SHARE") or 0.6)
-    except ValueError:
-        RULE_SHARE = 0.6
-    if not 0.2 <= RULE_SHARE <= 1:       # below about 0.2 the profile memories themselves may not fit
-        RULE_SHARE = 0.6
-    _waiting = [c for c in candidates if c[4] in (1, 2)]
-    _others_need = (sum(len(_entry_text(c[1], c[2], c[3])) + 1 for c in _waiting)
-                    + sum(len(_header(t)) + 1 for t in {c[4] for c in _waiting}))
-    _rule_budget = budget - min(_others_need, int(budget * (1 - RULE_SHARE)))
-    _rules_used = len(_header(0)) + 1            # the rules' own header comes out of their share
-
-    for score, mid, doc, meta, tier in candidates:
-        entry = _entry_text(mid, doc, meta)
-        if tier == 0 and _rules_used + len(entry) + 1 > _rule_budget:
-            continue                 # the rules' share is full: the rest of the budget is kept for other memories
-
-        # Add tier header
-        if tier != current_tier:
-            header = _header(tier)
-            if budget - len(header) - len(entry) < 0:
-                break
-            lines.append(header)
-            budget -= len(header) + 1
-            current_tier = tier
-
-        if budget - len(entry) < 0:
-            break  # budget exhausted
-
-        lines.append(entry)
-        budget -= len(entry) + 1
-        if tier == 0:
-            _rules_used += len(entry) + 1
-        included_ids.append(mid)
-        included_count += 1
-
-    # ── Step 5: Agent, skill, and doc inventory ──
+    # The agent and skill inventory comes first in the counting (it is printed after the memories): at most
+    # INVENTORY_RESERVE of it, row by row, and a line saying how many rows did not fit.
     import glob as _glob
 
     def _scan_inventory(dirs, prefix=""):
@@ -401,49 +389,115 @@ if first_msg:
         ("project", os.path.join(cwd, ".claude", "commands")),
         ("global", os.path.expanduser("~/.claude/commands")),
     ], prefix="/")
-    if agent_lines:
-        lines.append("\n[cortex] Agents:")
-        lines.extend(agent_lines)
-    if skill_lines:
-        lines.append("\n[cortex] Skills:")
-        lines.extend(skill_lines)
+    tail = []                                   # printed after the memories
+    _inventory_left = INVENTORY_RESERVE
+    _not_listed = 0
+    for _name, _rows in (("Agents", agent_lines), ("Skills", skill_lines)):
+        _head = f"\n[cortex] {_name}:"
+        _shown = []
+        for _row in _rows:
+            _c = _cost(_row) + (0 if _shown else _cost(_head))
+            if _c > _inventory_left:
+                _not_listed += 1
+                continue
+            _shown.append(_row)
+            _inventory_left -= _c
+        if _shown:
+            tail += [_head] + _shown
+    if _not_listed:
+        tail.append(f"[cortex] {_not_listed} more agents and skills are not listed here.")
     if _settings_line:                    # a settings program the user configured (worked out above)
-        lines.append("\n" + _settings_line)
+        tail.append("\n" + _settings_line)
 
-    skipped = len(candidates) - included_count
-    if skipped > 0:
-        lines.append(f"\n[cortex] Showing {included_count}/{included_count + skipped} memories (ranked by relevance). Use mcp__cortex__memory_search for more.")
-    if _held_back:
-        _what = ("1 rule memory tagged for another project was held back (it loads on a close match)" if _held_back == 1
-                 else f"{_held_back} rule memories tagged for other projects were held back (each loads on a close match)")
-        lines.append(f"\n[cortex] {_what}. Use mcp__cortex__memory_search to find one.")
+    NOTICE_RESERVE = 400                  # the "Showing N/M" and held-back lines, added after the memories
+    budget = CONTEXT_LIMIT - _cost(title) - sum(_cost(x) for x in tail) - NOTICE_RESERVE
+    mem_lines = []
+    included_ids = []
+    included_count = 0
+    current_tier = -1
 
-    if not (included_count > 0 or agent_lines):
+    # Rules (tier 0) take at most RULE_SHARE of the budget while the current project's context and references (tiers 1
+    # and 2) wait for the rest, so those load on the first prompt too (owner decision 2026-11-30); what they do not need
+    # goes back to the rules, and global and other references get what is left. Both sides count what the loop takes:
+    # entries and section headers, each with its newline. CORTEX_RECALL_RULE_SHARE sets the share (1 = no limit: the
+    # rules may take the whole budget); a value under 0.2, where the profile memories may not fit, means the default.
+    try:
+        RULE_SHARE = float(os.environ.get("CORTEX_RECALL_RULE_SHARE") or 0.6)
+    except ValueError:
+        RULE_SHARE = 0.6
+    if not 0.2 <= RULE_SHARE <= 1:       # below about 0.2 the profile memories themselves may not fit
+        RULE_SHARE = 0.6
+    _waiting = [c for c in candidates if c[4] in (1, 2)]
+    _others_need = (sum(_cost(_entry_text(c[1], c[2], c[3])) for c in _waiting)
+                    + sum(_cost(_header(t)) for t in {c[4] for c in _waiting}))
+    _rule_budget = budget - min(_others_need, int(budget * (1 - RULE_SHARE)))
+    _rules_used = _cost(_header(0))              # the rules' own header comes out of their share
+
+    for score, mid, doc, meta, tier in candidates:
+        entry = _entry_text(mid, doc, meta)
+        entry_cost = _cost(entry)
+        if tier == 0 and _rules_used + entry_cost > _rule_budget:
+            continue                 # the rules' share is full: the rest of the budget is kept for other memories
+        header = _header(tier) if tier != current_tier else ""
+        cost = entry_cost + (_cost(header) if header else 0)
+        if cost > budget:
+            continue                 # too long for what is left: a shorter, lower-ranked one may still fit
+        if header:
+            mem_lines.append(header)
+            current_tier = tier
+        mem_lines.append(entry)
+        budget -= cost
+        if tier == 0:
+            _rules_used += entry_cost
+        included_ids.append(mid)
+        included_count += 1
+
+    def _assemble():
+        out = [title] + mem_lines + tail
+        skipped = len(candidates) - included_count
+        if skipped > 0:
+            out.append(f"\n[cortex] Showing {included_count}/{included_count + skipped} memories (ranked by relevance). Use mcp__cortex__memory_search for more.")
+        if _held_back:
+            _what = ("1 rule memory tagged for another project was held back (it loads on a close match)" if _held_back == 1
+                     else f"{_held_back} rule memories tagged for other projects were held back (each loads on a close match)")
+            out.append(f"\n[cortex] {_what}. Use mcp__cortex__memory_search to find one.")
+        return "\n".join(out)
+
+    # The cap is the host's, so the whole text is checked once more: should it still be over, memories go from the
+    # end (and a section header left with no entry goes too), never the inventory, the settings line or the notices.
+    context_text = _assemble()
+    while _cost(context_text) - 1 > CONTEXT_LIMIT and mem_lines:
+        mem_lines.pop()
+        included_ids.pop()
+        included_count -= 1
+        if mem_lines and mem_lines[-1].startswith("\n== "):
+            mem_lines.pop()
+        context_text = _assemble()
+
+    if not (included_count > 0 or agent_lines or skill_lines or _held_back):
         _exit_with_settings_line()           # nothing else to show: the settings line alone
-    if included_count > 0 or agent_lines:
-        try:                                     # the status line's note: best effort, never the context's cost
-            with open(ACTIVITY_FILE, "w") as af:
-                af.write(f"loaded {included_count} (session start)")
-        except OSError:
-            pass
+    try:                                     # the status line's note: best effort, never the context's cost
+        with open(ACTIVITY_FILE, "w") as af:
+            af.write(f"loaded {included_count} (session start)")
+    except OSError:
+        pass
 
-        # Log recalled IDs
-        try:
-            recall_log = os.path.expanduser("~/.claude/.cortex_recall_log")
-            with open(recall_log, "a") as rl:
-                rl.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {','.join(included_ids)}\n")
-        except Exception:
-            pass
+    # Log recalled IDs
+    try:
+        recall_log = os.path.expanduser("~/.claude/.cortex_recall_log")
+        with open(recall_log, "a") as rl:
+            rl.write(f"{time.strftime('%Y-%m-%dT%H:%M:%S')} {','.join(included_ids)}\n")
+    except Exception:
+        pass
 
-        context_text = '\n'.join(lines)
-        output = json.dumps({
-            "suppressOutput": True,
-            "hookSpecificOutput": {
-                "hookEventName": "UserPromptSubmit",
-                "additionalContext": context_text
-            }
-        })
-        print(output)
+    output = json.dumps({
+        "suppressOutput": True,
+        "hookSpecificOutput": {
+            "hookEventName": "UserPromptSubmit",
+            "additionalContext": context_text
+        }
+    })
+    print(output)
 
 
 # ================================================================

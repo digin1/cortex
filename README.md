@@ -139,7 +139,18 @@ Add the following to your `~/.claude/settings.json` (merge with any existing set
       "mcp__cortex__memory_delete",
       "mcp__cortex__memory_update",
       "mcp__cortex__memory_merge",
-      "mcp__cortex__memory_stats"
+      "mcp__cortex__memory_stats",
+      "mcp__cortex__reminder_add",
+      "mcp__cortex__reminder_list",
+      "mcp__cortex__reminder_done",
+      "mcp__cortex__reminder_snooze",
+      "mcp__cortex__reminder_drop",
+      "mcp__cortex__plan_create",
+      "mcp__cortex__plan_list",
+      "mcp__cortex__plan_get",
+      "mcp__cortex__plan_check",
+      "mcp__cortex__plan_update",
+      "mcp__cortex__plan_delete"
     ]
   },
   "statusLine": {
@@ -410,7 +421,7 @@ On the first message of every session, cortex detects your project from `cwd` an
 | Project context | Matching project + global, as the budget allows | Architecture, decisions, gotchas |
 | References | Current project's, then global, then other projects', as the budget allows | File paths, commands, endpoints |
 
-Memories fill a budget of about 13,300 characters in tier order (rules, project context, project references, global, other references). While the current project's context and references are waiting, rules take at most about 60% of it (`CORTEX_RECALL_RULE_SHARE`, default 0.6; 1 = no limit; values under 0.2 are treated as 0.6) and the rest is kept for those; whatever they do not need goes back to the rules, and global and other references get what is left. Within a tier the closest to the prompt come first, except that profile memories (type `user`) always open the rules tier, so who you are loads on every first prompt. A rule too long for what is left of the rules' share is passed over, and a shorter, lower-ranked one can still take its place. The `Showing N/M memories` line says how many did not fit.
+The whole first-prompt context (title, memories, agent and skill list, settings line, notices) is kept to at most 9,500 characters, counted as Claude Code counts them: over 10,000, Claude Code replaces a hook's context with a file path and a 2,000-character preview. The agent and skill list takes at most 2,500 of it, and a line says how many rows did not fit. Memories fill the rest in tier order (rules, project context, project references, global, other references). While the current project's context and references are waiting, rules take at most about 60% of it (`CORTEX_RECALL_RULE_SHARE`, default 0.6; 1 = no limit; values under 0.2 are treated as 0.6) and the rest is kept for those; whatever they do not need goes back to the rules, and global and other references get what is left. Within a tier the closest to the prompt come first, except that profile memories (type `user`) always open the rules tier, so who you are loads on every first prompt. A memory too long for what is left is passed over, and a shorter, lower-ranked one can still take its place. The `Showing N/M memories` line says how many did not fit. On the first prompt a memory counts as this project's when its project is a whole folder name in the working directory, or the name of the repo it is in (a linked worktree's main checkout), in any case. That one definition picks the title, the project tiers and which rules are held back. Later prompts' project boost still matches any part of the working directory.
 
 Tag a rule that applies in every project `global`: one tagged for a project is held back from other projects' first prompts unless it matches closely, and the context says how many were held back. `CORTEX_RECALL_SCOPE_RULES=0` turns this off, and ranks rules as before.
 
@@ -506,7 +517,7 @@ Unlike the automatic path (which uses LLM knowledge only), the manual command us
 | `UserPromptSubmit` | `recall.sh` | Sync | Inject memories into Claude's context |
 | `UserPromptSubmit` | `reminders.sh` | Sync | Surface due + subject-matched reminders |
 | `UserPromptSubmit` | `plans.sh` | Sync | Surface active + subject-matched plans |
-| `PreToolUse` | `cortex_pretool_enrich.sh` | Sync | Fill in a new plan's repo + log every cortex call (approves nothing else) |
+| `PreToolUse` | `cortex_pretool_enrich.sh` | Sync | Fill in a new plan's repo + log every cortex call (approves nothing) |
 | `PostToolUse(Agent)` | `agent_track.sh` | Sync | Track agent spawns in usage ledger |
 | `SubagentStart` | `agent_context_inject.sh` | Sync | Inject domain memories into spawned agents |
 | `PreCompact` | `compact_save.sh` | Sync | Extract memories + create/evaluate agents |
@@ -832,12 +843,14 @@ plan_update(plan_id="plan_migrate_auth_to_oidc", note="reporting blocked on IdP 
 │       ├── chroma_client.py       # ChromaDB client (v2 API, localhost:8100)
 │       ├── reminders.py           # Reminders collection: add, surface, snooze, close
 │       ├── plans.py               # Plans collection: checklists, surfacing, status summary
+│       ├── plan_scope.py          # Which project a folder belongs to (plans, first-prompt recall, session-end memories)
 ├── cortex-db/              # ChromaDB persistent storage
 ├── agent-usage.jsonl              # Agent spawn ledger
 ├── .cortex_activity                 # Live activity indicator
 ├── .cortex_audit.jsonl              # Audit trail for all memory operations
 ├── .cortex_recall_log               # Recall tracking for hygiene
-├── .cortex_ops_log.jsonl            # PreToolUse operation log
+├── .cortex_ops_log.jsonl            # PreToolUse operation log (owner-only)
+├── .cortex_ops_log.jsonl.lock       # Serialises its appends and rotation
 ├── .cortex_sessions.jsonl           # Session start/end markers
 ├── .cortex_config                   # Feature toggles JSON (auto_learn, auto_skills, etc.)
 ├── .cortex_plans.lock               # Serialises plan edits across concurrent sessions
@@ -873,8 +886,8 @@ Project-level agents live at `<project>/.claude/agents/*.md` with `memory: proje
 | **Daily cooldowns** | Bootstrap + hygiene run max once per project per day |
 | **Weekly cooldowns** | Skill discovery runs max once per project per week |
 | **Operation logging** | Every cortex tool call logged via PreToolUse hook |
-| **Plan project tagging** | PreToolUse gives a plan created with no project the current repo's name (memories are never re-tagged: an empty project there means global) |
-| **Process locks** | learn.sh and cleanup.sh use file locks to prevent concurrent runs |
+| **Plan project tagging** | PreToolUse gives a plan created with no project the current repo's name (`lib/plan_scope.py`, shared with `plans.sh`, so a linked worktree's plans surface there too). It does this for the user-installed cortex server, and for a host that doesn't say which server a tool came from (Claude Code before 2.1.274, other agents); a project's or plugin's own server named cortex is left alone. It makes no permission decision. Memories are never re-tagged: an empty project there means global |
+| **Process locks** | learn.sh and cleanup.sh use file locks to prevent concurrent runs; the ops log's appends and rotation share `.cortex_ops_log.jsonl.lock` |
 | **Ops log rotation** | `.cortex_ops_log.jsonl` rotated at 500KB |
 | **Safe JSON encoding** | Session end cleanup escapes content to prevent injection |
 

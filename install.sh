@@ -286,12 +286,58 @@ for event in list(existing_hooks):
 # Earlier versions gave the enrich hook the matcher mcp__cortex, which matches no tool (a matcher of
 # letters and underscores only must equal the whole tool name), so it never ran. The merge below
 # keys on the command and would keep that matcher: correct it here.
-for group in existing_hooks.get('PreToolUse', []):
-    if group.get('matcher') == 'mcp__cortex' and any(
-            'cortex_pretool_enrich.sh' in h.get('command', '') for h in group.get('hooks', [])):
+# Only the enrich hook moves: another handler that shared its group keeps the old matcher, so the upgrade never
+# starts running someone else's hook on every cortex call.
+# The enrich hook is recognised by the exact commands the installer and the README write (the installer's own path,
+# the README's ~ spelling, and that spelling expanded), and rewritten to the installer's command, so the merge that
+# follows sees it and adds no second copy. A wrapper that merely names the script is someone else's hook.
+enrich_command = cortex_hooks['PreToolUse'][0]['hooks'][0]['command']
+enrich_commands = {'bash ' + s + ' 2>/dev/null' for s in (
+    '$CORTEX_DIR/cortex_pretool_enrich.sh',
+    '~/.claude/skills/cortex/cortex_pretool_enrich.sh',
+    os.path.expanduser('~/.claude/skills/cortex/cortex_pretool_enrich.sh'))}
+def is_enrich(h):
+    return h.get('type', 'command') == 'command' and h.get('command') in enrich_commands
+pretool_groups = existing_hooks.get('PreToolUse', [])
+for group in list(pretool_groups):
+    matcher = group.get('matcher')
+    if matcher not in ('mcp__cortex', 'mcp__cortex__.*'):
+        continue
+    hooks = group.get('hooks', [])
+    if matcher == 'mcp__cortex__.*':
+        group['hooks'] = [dict(h, command=enrich_command) if is_enrich(h) else h for h in hooks]
+        continue
+    enrich = [dict(h, command=enrich_command) for h in hooks if is_enrich(h)]
+    other = [h for h in hooks if not is_enrich(h)]
+    if enrich and other:
+        group['hooks'] = other
+        pretool_groups.append({**group, 'matcher': 'mcp__cortex__.*', 'hooks': enrich})
+    elif enrich:
         group['matcher'] = 'mcp__cortex__.*'
+        group['hooks'] = enrich
+# One enrich hook under the working matcher: a later copy there (two spellings of the same install) goes. Groups
+# under any other matcher are the user's own and stay as they are.
+seen_enrich = False
+for group in pretool_groups:
+    if group.get('matcher') != 'mcp__cortex__.*':
+        continue
+    kept = []
+    for h in group.get('hooks', []):
+        if h.get('type', 'command') == 'command' and h.get('command') == enrich_command:
+            if seen_enrich:
+                continue
+            seen_enrich = True
+        kept.append(h)
+    group['hooks'] = kept
+if 'PreToolUse' in existing_hooks:
+    existing_hooks['PreToolUse'] = [g for g in pretool_groups if g.get('hooks')]
 
 for event, hook_list in cortex_hooks.items():
+    if event == 'PreToolUse':
+        # Installed when no enrich hook is under the working matcher, whatever other matchers hold
+        if not seen_enrich:
+            existing_hooks.setdefault(event, []).extend(hook_list)
+        continue
     if event not in existing_hooks:
         existing_hooks[event] = hook_list
     else:

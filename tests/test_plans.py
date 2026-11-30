@@ -15,6 +15,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -837,6 +838,13 @@ class PlanToolTests(_IsolatedStore):
         self.assertIn("Plan store unavailable", self.M.plan_create("anything at all"))
 
 
+# git for test fixtures, with no global or system config (a developer's signing or hooks setting must not apply)
+# (and a HOME with no config in it, since git before 2.32 ignores GIT_CONFIG_GLOBAL)
+_NO_GIT_HOME = os.path.join(tempfile.gettempdir(), "cortex-tests-no-git-config")
+GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", HOME=_NO_GIT_HOME,
+               XDG_CONFIG_HOME=_NO_GIT_HOME)
+
+
 class EnrichHookTests(unittest.TestCase):
     """cortex_pretool_enrich.sh fills in plan_create's project from the repo."""
 
@@ -845,7 +853,7 @@ class EnrichHookTests(unittest.TestCase):
         cls.tmp = tempfile.TemporaryDirectory()
         base = cls.tmp.name
         cls.repo = os.path.join(base, "shop-api")
-        git = lambda *a: subprocess.run(["git", *a], capture_output=True, check=True)
+        git = lambda *a: subprocess.run(["git", *a], capture_output=True, check=True, env=GIT_ENV)
         git("init", "-q", cls.repo)
         git("-C", cls.repo, "-c", "user.email=t@example.org", "-c", "user.name=t",
             "commit", "-q", "--allow-empty", "-m", "init")
@@ -860,9 +868,9 @@ class EnrichHookTests(unittest.TestCase):
     def tearDownClass(cls):
         cls.tmp.cleanup()
 
-    def _output(self, tool, tool_input, cwd, home=None, env_extra=None):
+    def _output(self, tool, tool_input, cwd, home=None, env_extra=None, extra=None):
         payload = json.dumps({"tool_name": f"mcp__cortex__{tool}", "tool_input": tool_input,
-                              "cwd": cwd})
+                              "cwd": cwd, **(extra or {})})
         env = dict(os.environ, CORTEX_OPS_LOG=self.log)
         if home:
             env["HOME"] = home
@@ -872,8 +880,8 @@ class EnrichHookTests(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr)
         return p.stdout.strip()
 
-    def _run(self, tool, tool_input, cwd, home=None, env_extra=None):
-        out = self._output(tool, tool_input, cwd, home, env_extra)
+    def _run(self, tool, tool_input, cwd, home=None, env_extra=None, extra=None):
+        out = self._output(tool, tool_input, cwd, home, env_extra, extra)
         if not out:
             return None
         return json.loads(out)["hookSpecificOutput"].get("updatedInput", {}).get("project")
@@ -906,8 +914,9 @@ class EnrichHookTests(unittest.TestCase):
         self.assertIsNone(self._run("plan_create", {"title": "t"}, home, home=home))
         self.assertEqual(self._run("plan_create", {"title": "t"}, self.plain, home=home), "deeper")
 
-    def test_only_an_enriched_plan_create_gets_a_permission_decision(self):
-        """Every other cortex call must go through the user's own permission rules: the hook prints nothing."""
+    def test_the_hook_never_makes_a_permission_decision(self):
+        """Every cortex call goes through the user's own permission rules: the hook prints nothing, and an enriched
+        plan_create carries only its changed input, never a decision."""
         for tool, tool_input in (("settings_change", {"name": "x", "value": "y", "words": "w"}),
                                  ("memory_delete", {"memory_id": "m"}),
                                  ("memory_store", {"content": "c"}),
@@ -915,8 +924,214 @@ class EnrichHookTests(unittest.TestCase):
             with self.subTest(tool=tool):
                 self.assertEqual(self._output(tool, tool_input, self.repo), "")
         out = json.loads(self._output("plan_create", {"title": "t", "items": "a"}, self.repo))
-        self.assertEqual(out["hookSpecificOutput"]["updatedInput"],
-                         {"title": "t", "items": "a", "project": "shop-api"})
+        self.assertEqual(out, {"hookSpecificOutput": {"hookEventName": "PreToolUse", "updatedInput":
+                                                      {"title": "t", "items": "a", "project": "shop-api"}}})
+
+    def test_only_the_user_installed_cortex_server_is_changed(self):
+        """A project or plugin can define its own server named cortex: the host's mcp_server says where a tool came
+        from, and only the user-installed one is enriched. A host that doesn't say (older clients, other agents) is
+        still enriched, since the hook approves nothing."""
+        cwd = os.path.join(self.repo, "src", "billing")
+        for source, expected in (("user", "shop-api"), ("project", None), ("plugin", None), ("local", None)):
+            with self.subTest(source=source):
+                self.assertEqual(self._run("plan_create", {"title": "t"}, cwd,
+                                           extra={"mcp_server": {"name": "cortex", "source": source}}), expected)
+        self.assertEqual(self._run("plan_create", {"title": "t"}, cwd), "shop-api")
+        self.assertIsNone(self._run("plan_mcp__cortex__create", {"title": "t"}, cwd))   # a .replace() read "plan_create"
+
+    def test_a_large_checklist_still_gets_its_project(self):
+        """The input comes in on its own file handle: a checklist within the plan limits (150 items of up to 500
+        characters) must not pass the per-argument size limit and stop the hook."""
+        items = "\n".join(f"- [ ] {n} " + "\u00e9" * 450 for n in range(150))
+        out = json.loads(self._output("plan_create", {"title": "t", "items": items},
+                                      os.path.join(self.repo, "src", "billing")))
+        self.assertEqual(out["hookSpecificOutput"]["updatedInput"]["project"], "shop-api")
+        self.assertEqual(out["hookSpecificOutput"]["updatedInput"]["items"], items)
+
+    def test_the_ops_log_is_owner_only(self):
+        """The log holds search queries: created owner-only, and an existing readable one is tightened."""
+        for seeded in (False, True):
+            log = os.path.join(self.tmp.name, f"private-{seeded}.jsonl")
+            if seeded:
+                with open(log, "w") as f:
+                    f.write("")
+                os.chmod(log, 0o644)
+            payload = json.dumps({"tool_name": "mcp__cortex__memory_search", "tool_input": {"query": "q"},
+                                  "cwd": self.repo})
+            subprocess.run(["bash", os.path.join(ROOT, "cortex_pretool_enrich.sh")], input=payload, text=True,
+                           capture_output=True, timeout=30, env=dict(os.environ, CORTEX_OPS_LOG=log),
+                           preexec_fn=lambda: os.umask(0o022))
+            with self.subTest(seeded=seeded):
+                self.assertEqual(oct(os.stat(log).st_mode & 0o777), oct(0o600))
+                with open(log) as f:
+                    self.assertEqual(json.loads(f.read().splitlines()[-1])["query"], "q")
+
+    @unittest.skipUnless(os.path.isfile("/proc/locks"), "needs /proc/locks to see a blocked writer")
+    def test_the_log_is_written_under_its_lock(self):
+        """A rotation reads the log and replaces it; a line appended between the two would be lost. Every writer takes
+        the lock beside the log first, so while another holds it, the hook waits instead of writing."""
+        import fcntl
+        log = os.path.join(self.tmp.name, "locked.jsonl")
+        payload = json.dumps({"tool_name": "mcp__cortex__plan_check", "tool_input": {"plan_id": "waits"},
+                              "cwd": self.repo})
+        with open(log + ".lock", "a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.Popen(["bash", os.path.join(ROOT, "cortex_pretool_enrich.sh")], stdin=subprocess.PIPE,
+                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, text=True,
+                                 env=dict(os.environ, CORTEX_OPS_LOG=log))
+            p.stdin.write(payload)
+            p.stdin.close()
+            ino = os.fstat(lock.fileno()).st_ino
+            deadline, waiting = time.monotonic() + 20, False
+            while not waiting and time.monotonic() < deadline:
+                with open("/proc/locks") as fh:          # a blocked waiter is listed with "->"
+                    waiting = any("->" in l and (":%d " % ino) in l for l in fh)
+                if not waiting:
+                    time.sleep(0.05)
+            written_while_locked = os.path.exists(log) and "waits" in open(log).read()
+            self.assertTrue(waiting or written_while_locked, "the hook neither waited on the lock nor wrote")
+            fcntl.flock(lock, fcntl.LOCK_UN)
+        p.wait(timeout=30)
+        self.assertFalse(written_while_locked, "the hook wrote the log while another writer held its lock")
+        with open(log) as f:
+            self.assertIn("waits", f.read())
+
+    def test_an_oversized_id_never_empties_the_log(self):
+        """Ids are logged capped, and rotation skips a single row bigger than what it keeps instead of keeping none."""
+        log = os.path.join(self.tmp.name, "oversized.jsonl")
+        now = time.strftime("%Y-%m-%dT%H:%M:%S")
+        with open(log, "w") as f:
+            f.write(json.dumps({"timestamp": now, "tool": "marker-before", "cwd": "/x"}) + "\n")
+            f.write(json.dumps({"timestamp": now, "tool": "legacy-huge", "memory_id": "m" * 300_000}) + "\n")
+            f.write(json.dumps({"timestamp": "2000-01-01T00:00:00", "tool": "old", "cwd": "/x" * 40}) + "\n" * 1
+                    + (json.dumps({"timestamp": "2000-01-01T00:00:00", "tool": "old", "cwd": "/x" * 40}) + "\n") * 1500)
+            f.write(json.dumps({"timestamp": now, "tool": "marker-after", "cwd": "/x"}) + "\n")
+        payload = json.dumps({"tool_name": "mcp__cortex__memory_get", "tool_input": {"memory_id": "i" * 501_000},
+                              "cwd": self.repo})
+        subprocess.run(["bash", os.path.join(ROOT, "cortex_pretool_enrich.sh")], input=payload, text=True,
+                       capture_output=True, timeout=60, env=dict(os.environ, CORTEX_OPS_LOG=log))
+        with open(log) as f:
+            rows = [json.loads(line) for line in f if line.strip()]
+        self.assertEqual([r["tool"] for r in rows], ["marker-before", "marker-after", "memory_get"])
+        self.assertLessEqual(len(rows[-1]["memory_id"]), 515)
+
+    def test_another_servers_calls_are_not_logged(self):
+        """A project's own server named cortex is not ours: its queries stay out of the cortex log."""
+        log = os.path.join(self.tmp.name, "foreign.jsonl")
+        for source, query in (("project", "foreign-marker"), ("user", "own-marker")):
+            payload = json.dumps({"tool_name": "mcp__cortex__memory_search", "tool_input": {"query": query},
+                                  "cwd": self.repo, "mcp_server": {"name": "cortex", "source": source}})
+            subprocess.run(["bash", os.path.join(ROOT, "cortex_pretool_enrich.sh")], input=payload, text=True,
+                           capture_output=True, timeout=30, env=dict(os.environ, CORTEX_OPS_LOG=log))
+        with open(log) as f:
+            text = f.read()
+        self.assertIn("own-marker", text)
+        self.assertNotIn("foreign-marker", text)
+
+    def test_a_log_path_that_is_not_a_file_gets_nothing(self):
+        """CORTEX_OPS_LOG=/dev/null (running the hook by hand) must not get a lock beside it or a chmod; a folder
+        stands in for the device here, so a regression can't harm the machine running the test."""
+        as_dir = os.path.join(self.tmp.name, "as-dir.jsonl")
+        os.makedirs(as_dir, exist_ok=True)
+        payload = json.dumps({"tool_name": "mcp__cortex__memory_search", "tool_input": {"query": "q"},
+                              "cwd": self.repo})
+        p = subprocess.run(["bash", os.path.join(ROOT, "cortex_pretool_enrich.sh")], input=payload, text=True,
+                           capture_output=True, timeout=30, env=dict(os.environ, CORTEX_OPS_LOG=as_dir))
+        self.assertEqual(p.returncode, 0)
+        self.assertFalse(os.path.exists(as_dir + ".lock"))
+
+    def test_a_fifo_at_the_lock_path_does_not_hang_the_hook(self):
+        """The lock is opened without blocking and must be a regular file: a FIFO there would stop the hook before it
+        names the plan."""
+        log = os.path.join(self.tmp.name, "fifo-lock.jsonl")
+        os.mkfifo(log + ".lock")
+        payload = json.dumps({"tool_name": "mcp__cortex__plan_create", "tool_input": {"title": "t"},
+                              "cwd": os.path.join(self.repo, "src", "billing")})
+        p = subprocess.run(["bash", os.path.join(ROOT, "cortex_pretool_enrich.sh")], input=payload, text=True,
+                           capture_output=True, timeout=20, env=dict(os.environ, CORTEX_OPS_LOG=log))
+        self.assertEqual(json.loads(p.stdout)["hookSpecificOutput"]["updatedInput"]["project"], "shop-api")
+        self.assertFalse(os.path.exists(log))
+
+    def test_a_dangling_symlink_as_the_log_gets_nothing(self):
+        """A log path that is a symlink to a missing file is not a regular file: nothing is created at either end."""
+        target_dir = os.path.join(self.tmp.name, "link-target")
+        os.makedirs(target_dir, exist_ok=True)
+        log = os.path.join(self.tmp.name, "dangling.jsonl")
+        os.symlink(os.path.join(target_dir, "gone.jsonl"), log)
+        payload = json.dumps({"tool_name": "mcp__cortex__memory_search", "tool_input": {"query": "q"},
+                              "cwd": self.repo})
+        subprocess.run(["bash", os.path.join(ROOT, "cortex_pretool_enrich.sh")], input=payload, text=True,
+                       capture_output=True, timeout=30, env=dict(os.environ, CORTEX_OPS_LOG=log))
+        self.assertFalse(os.path.exists(os.path.join(target_dir, "gone.jsonl")))
+        self.assertFalse(os.path.exists(log + ".lock"))
+
+    def test_an_older_git_still_names_the_repo(self):
+        """The hook asks git only for options it has had since 2.13: a git that refuses --path-format still works."""
+        shim = os.path.join(self.tmp.name, "oldgit")
+        os.makedirs(shim, exist_ok=True)
+        real = shutil.which("git")
+        with open(os.path.join(shim, "git"), "w") as f:
+            f.write('#!/bin/sh\ncase "$*" in *--path-format*) echo "unknown option" >&2; exit 129;; esac\n'
+                    'exec %s "$@"\n' % real)
+        os.chmod(os.path.join(shim, "git"), 0o755)
+        self.assertEqual(self._run("plan_create", {"title": "t"}, os.path.join(self.repo, "src", "billing"),
+                                   env_extra={"PATH": shim + os.pathsep + os.environ["PATH"]}), "shop-api")
+
+    def test_a_path_with_line_separators_still_names_the_repo(self):
+        """A folder above the repo whose name holds a newline or U+2028 must not be read as extra lines of git's
+        answer."""
+        for odd in ("line\u2028sep", "new\nline"):
+            repo = os.path.join(self.tmp.name, odd, "shop-odd")
+            subprocess.run(["git", "init", "-q", repo], capture_output=True, check=True, env=GIT_ENV)
+            os.makedirs(os.path.join(repo, "sub"), exist_ok=True)
+            with self.subTest(parent=repr(odd)):
+                self.assertEqual(self._run("plan_create", {"title": "t"}, os.path.join(repo, "sub")), "shop-odd")
+
+    def test_a_checkout_whose_git_folder_lives_elsewhere_keeps_its_name(self):
+        """git init --separate-git-dir: the checkout is named, not the folder that holds its git data."""
+        checkout = os.path.join(self.tmp.name, "shop-ext")
+        meta = os.path.join(self.tmp.name, "metadata-store", ".git")
+        os.makedirs(os.path.dirname(meta), exist_ok=True)        # git needs the git folder's parent to exist
+        subprocess.run(["git", "init", "-q", "--separate-git-dir", meta, checkout], capture_output=True, check=True, env=GIT_ENV)
+        os.makedirs(os.path.join(checkout, "sub"), exist_ok=True)
+        self.assertEqual(self._run("plan_create", {"title": "t"}, os.path.join(checkout, "sub")), "shop-ext")
+
+    def test_a_broken_worktree_lends_no_subfolder_name(self):
+        """A worktree whose metadata moved is a repo git can't read, not "no repo": the plan stays global."""
+        broken = os.path.join(self.tmp.name, "broken-wt")
+        os.makedirs(os.path.join(broken, "billing"), exist_ok=True)
+        with open(os.path.join(broken, ".git"), "w") as f:
+            f.write("gitdir: " + os.path.join(self.tmp.name, "gone", "worktrees", "x") + "\n")
+        self.assertIsNone(self._run("plan_create", {"title": "t"}, os.path.join(broken, "billing")))
+        plain = os.path.join(self.tmp.name, "plain-parent", "billing")
+        os.makedirs(plain, exist_ok=True)
+        self.assertEqual(self._run("plan_create", {"title": "t"}, plain), "billing")
+
+    def test_names_storage_would_read_differently_are_not_used(self):
+        """Plan storage reads "global" (any case) as everywhere and trims names, so such repo names name nothing."""
+        for name in ("Global", "shop-api "):
+            repo = os.path.join(self.tmp.name, "oddnames", name)
+            subprocess.run(["git", "init", "-q", repo], capture_output=True, check=True, env=GIT_ENV)
+            with self.subTest(name=name):
+                self.assertIsNone(self._run("plan_create", {"title": "t"}, repo))
+
+    def test_the_walk_stops_at_home_and_above_and_at_the_login(self):
+        """Outside a repo, a folder beside home must not climb to home's parent; and the account's login (which
+        can differ from the home folder's name) never names a plan, in any case."""
+        home = os.path.join(self.tmp.name, "staff", "someuser")
+        code = os.path.join(self.tmp.name, "staff", "code")
+        os.makedirs(home, exist_ok=True)
+        os.makedirs(code, exist_ok=True)
+        self.assertIsNone(self._run("plan_create", {"title": "t"}, code, home=home))
+        import pwd
+        login = pwd.getpwuid(os.getuid()).pw_name
+        mine = os.path.join(self.tmp.name, "shared", login.upper())
+        os.makedirs(os.path.join(mine, "proj"), exist_ok=True)
+        other_home = os.path.join(self.tmp.name, "elsewhere-home")
+        os.makedirs(other_home, exist_ok=True)
+        self.assertIsNone(self._run("plan_create", {"title": "t"}, mine, home=other_home))
+        self.assertEqual(self._run("plan_create", {"title": "t"}, os.path.join(mine, "proj"), home=other_home),
+                         "proj")
 
     def test_memory_update_is_never_given_a_project(self):
         """An empty project on memory_update means "keep the memory's own": filling it in from the cwd would re-tag
@@ -936,14 +1151,14 @@ class EnrichHookTests(unittest.TestCase):
         os.makedirs(notes, exist_ok=True)
         self.assertEqual(self._run("plan_create", {"title": "t"}, notes, home=home), "notes")
         dot_home = os.path.join(self.tmp.name, "dotfiles-user")
-        subprocess.run(["git", "init", "-q", dot_home], capture_output=True, check=True)
+        subprocess.run(["git", "init", "-q", dot_home], capture_output=True, check=True, env=GIT_ENV)
         os.makedirs(os.path.join(dot_home, "notes"), exist_ok=True)
         self.assertIsNone(self._run("plan_create", {"title": "t"}, os.path.join(dot_home, "notes"),
                                     home=dot_home))
 
     def test_a_repo_whose_name_cannot_be_used_does_not_lend_a_subfolder_name(self):
         repo = os.path.join(self.tmp.name, ".dotrepo")
-        subprocess.run(["git", "init", "-q", repo], capture_output=True, check=True)
+        subprocess.run(["git", "init", "-q", repo], capture_output=True, check=True, env=GIT_ENV)
         sub = os.path.join(repo, "scripts")
         os.makedirs(sub, exist_ok=True)
         self.assertIsNone(self._run("plan_create", {"title": "t"}, sub))
@@ -971,16 +1186,6 @@ class EnrichHookTests(unittest.TestCase):
             self.skipTest("this git has no ownership check")
         self.assertIsNone(self._run("plan_create", {"title": "t"}, os.path.join(self.repo, "src", "billing"),
                                     env_extra={"GIT_TEST_ASSUME_DIFFERENT_OWNER": "1"}))
-
-    def test_a_git_without_path_format_still_names_the_repo(self):
-        """git before 2.31 echoes --path-format back and prints a relative path: the repo is still found."""
-        shim = os.path.join(self.tmp.name, "oldgit")
-        os.makedirs(shim, exist_ok=True)
-        with open(os.path.join(shim, "git"), "w") as f:
-            f.write('#!/bin/sh\ncase "$*" in *--git-common-dir*) printf -- "--path-format=absolute\\n../../.git\\n";; esac\n')
-        os.chmod(os.path.join(shim, "git"), 0o755)
-        self.assertEqual(self._run("plan_create", {"title": "t"}, os.path.join(self.repo, "src", "billing"),
-                                   env_extra={"PATH": shim + os.pathsep + os.environ["PATH"]}), "shop-api")
 
     def test_rotation_keeps_the_last_week(self):
         log = os.path.join(self.tmp.name, "rotate.jsonl")
@@ -1013,6 +1218,106 @@ class EnrichHookTests(unittest.TestCase):
         self.assertEqual((last["tool"], last["plan_id"]), ("plan_check", "plan_x"))
 
 
+class InstallerUpgradeTests(unittest.TestCase):
+    """A hand-installed enrich hook (the README's ~ spelling) alone in its group, under the old or the new matcher:
+    after the installer runs (twice), exactly one enrich hook, with its own settings kept."""
+
+    def test_a_standalone_manual_hook_ends_as_one(self):
+        src = open(os.path.join(ROOT, "install.sh")).read()
+        start = src.index('python3 -W ignore -c "\nimport json, os, re')
+        body = src[src.index('"', start) + 1:src.index('\n"', start)]
+        for matcher in ("mcp__cortex", "mcp__cortex__.*"):
+            with tempfile.TemporaryDirectory() as d, self.subTest(matcher=matcher):
+                settings = os.path.join(d, "settings.json")
+                cortex = os.path.join(d, "skills", "cortex")
+                with open(settings, "w") as f:
+                    json.dump({"hooks": {"PreToolUse": [{"matcher": matcher, "hooks": [
+                        {"type": "command", "timeout": 7,
+                         "command": "bash ~/.claude/skills/cortex/cortex_pretool_enrich.sh 2>/dev/null"}]}]}}, f)
+                env = dict(os.environ, SETTINGS_FILE=settings, CORTEX_DIR=cortex, CLAUDE_DIR=d, HOME=d)
+                for _ in range(2):
+                    r = subprocess.run(["bash", "-c", 'python3 -W ignore -c "' + body + '"'], env=env,
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                with open(settings) as f:
+                    groups = json.load(f)["hooks"]["PreToolUse"]
+                enrich = [(g["matcher"], h["command"], h.get("timeout")) for g in groups for h in g["hooks"]
+                          if "cortex_pretool_enrich.sh" in h["command"]]
+                self.assertEqual(enrich, [("mcp__cortex__.*", f"bash {cortex}/cortex_pretool_enrich.sh 2>/dev/null", 7)])
+
+
+    def test_a_custom_narrow_group_is_kept_and_the_working_one_stays_single(self):
+        """The installer's exact command under a narrower matcher of the user's own is theirs: it is kept, and the
+        working matcher still ends with exactly one enrich hook (installed if it had none)."""
+        src = open(os.path.join(ROOT, "install.sh")).read()
+        start = src.index('python3 -W ignore -c "\nimport json, os, re')
+        body = src[src.index('"', start) + 1:src.index('\n"', start)]
+        for with_working in (True, False):
+            with tempfile.TemporaryDirectory() as d, self.subTest(with_working=with_working):
+                settings = os.path.join(d, "settings.json")
+                cortex = os.path.join(d, "skills", "cortex")
+                command = f"bash {cortex}/cortex_pretool_enrich.sh 2>/dev/null"
+                groups = [{"matcher": "mcp__cortex__memory_search", "hooks": [{"type": "command", "command": command}]}]
+                if with_working:
+                    groups.append({"matcher": "mcp__cortex__.*",
+                                   "hooks": [{"type": "command", "command": command, "timeout": 7}]})
+                with open(settings, "w") as f:
+                    json.dump({"hooks": {"PreToolUse": groups}}, f)
+                env = dict(os.environ, SETTINGS_FILE=settings, CORTEX_DIR=cortex, CLAUDE_DIR=d, HOME=d)
+                for _ in range(2):
+                    r = subprocess.run(["bash", "-c", 'python3 -W ignore -c "' + body + '"'], env=env,
+                                       capture_output=True, text=True, timeout=60)
+                    self.assertEqual(r.returncode, 0, r.stderr)
+                with open(settings) as f:
+                    after = json.load(f)["hooks"]["PreToolUse"]
+                self.assertEqual([g["matcher"] for g in after if g["matcher"] == "mcp__cortex__memory_search"],
+                                 ["mcp__cortex__memory_search"])
+                working = [h for g in after if g["matcher"] == "mcp__cortex__.*" for h in g["hooks"]]
+                self.assertEqual(len(working), 1)
+                if with_working:
+                    self.assertEqual(working[0].get("timeout"), 7)
+
+
+class PlanScopeReaderTests(unittest.TestCase):
+    """plans.sh's side of plan naming, without the services: the repo name a session's folder belongs to."""
+
+    def test_repo_name_is_the_main_checkouts_from_a_linked_worktree(self):
+        from lib.plan_scope import repo_name
+        with tempfile.TemporaryDirectory() as d:
+            git = lambda *a: subprocess.run(["git", *a], capture_output=True, check=True, env=GIT_ENV)
+            repo = os.path.join(d, "shopwt-main")
+            git("init", "-q", repo)
+            git("-C", repo, "-c", "user.email=t@example.org", "-c", "user.name=t",
+                "commit", "-q", "--allow-empty", "-m", "init")
+            worktree = os.path.join(d, "feature-x")
+            git("-C", repo, "worktree", "add", "-q", worktree)
+            plain = os.path.join(d, "plain")
+            os.makedirs(plain)
+            self.assertEqual(repo_name(worktree), "shopwt-main")
+            self.assertEqual(repo_name(repo), "shopwt-main")
+            self.assertEqual(repo_name(plain), "")
+
+    def test_inherited_git_variables_do_not_choose_the_repo(self):
+        """A session started from a git hook inherits GIT_DIR and GIT_WORK_TREE: discovery still starts from cwd."""
+        from unittest import mock
+        from lib.plan_scope import repo_name
+        with tempfile.TemporaryDirectory() as d:
+            shop, billing, plain = (os.path.join(d, n) for n in ("shop-api", "billing", "plain"))
+            for r in (shop, billing):
+                subprocess.run(["git", "init", "-q", r], capture_output=True, check=True, env=GIT_ENV)
+            os.makedirs(os.path.join(billing, "sub"))
+            os.makedirs(plain)
+            with mock.patch.dict(os.environ, {"GIT_DIR": os.path.join(shop, ".git"), "GIT_WORK_TREE": shop}):
+                self.assertEqual(repo_name(os.path.join(billing, "sub")), "billing")
+                self.assertEqual(repo_name(plain), "")
+
+    def test_folder_names(self):
+        from lib.plan_scope import folder_names
+        self.assertEqual(folder_names("/W/Shop-API/src"), {"w", "shop-api", "src"})
+        if os.name != "nt":                         # one folder on POSIX
+            self.assertEqual(folder_names("/w/rapid\\api"), {"w", "rapid\\api"})
+
+
 class HookMatcherTests(unittest.TestCase):
     """A matcher made only of letters, digits and _ must equal the whole tool name, so "mcp__cortex" matched nothing
     and the enrich hook never ran. Every cortex matcher the installer or the README writes must match the tools."""
@@ -1027,6 +1332,40 @@ class HookMatcherTests(unittest.TestCase):
                 for m in matchers:
                     for t in tools:
                         self.assertTrue(re.fullmatch(m, t), f"{name}: matcher {m!r} does not match {t}")
+
+
+    def test_the_upgrade_moves_only_the_enrich_hook(self):
+        """An old install's matcher group may hold another handler too: the upgrade moves only the enrich hook to
+        the working matcher, and a second run changes nothing."""
+        src = open(os.path.join(ROOT, "install.sh")).read()
+        start = src.index('python3 -W ignore -c "\nimport json, os, re')
+        body = src[src.index('"', start) + 1:src.index('\n"', start)]
+        with tempfile.TemporaryDirectory() as d:
+            settings = os.path.join(d, "settings.json")
+            cortex = os.path.join(d, "skills", "cortex")
+            enrich = f"bash {cortex}/cortex_pretool_enrich.sh 2>/dev/null"
+            with open(settings, "w") as f:
+                json.dump({"hooks": {"PreToolUse": [{"matcher": "mcp__cortex", "hooks": [
+                    {"type": "command", "command": "bash ~/.claude/skills/cortex/cortex_pretool_enrich.sh 2>/dev/null",
+                     "timeout": 7},
+                    {"type": "command", "command": "bash /x/cortex_pretool_enrich.sh.backup"},
+                    {"type": "command", "command": "bash /x/wrapper.sh /x/cortex_pretool_enrich.sh"},
+                    {"type": "command", "command": "bash /x/someone-elses-check.sh"}]}]}}, f)
+            env = dict(os.environ, SETTINGS_FILE=settings, CORTEX_DIR=cortex, CLAUDE_DIR=d, HOME=d)
+            for _ in range(2):
+                r = subprocess.run(["bash", "-c", 'python3 -W ignore -c "' + body + '"'], env=env,
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, r.stderr)
+            with open(settings) as f:
+                groups = json.load(f)["hooks"]["PreToolUse"]
+        by_matcher = {}
+        for g in groups:
+            by_matcher.setdefault(g.get("matcher"), []).extend(g["hooks"])
+        self.assertEqual([h["command"] for h in by_matcher.get("mcp__cortex", [])],
+                         ["bash /x/cortex_pretool_enrich.sh.backup", "bash /x/wrapper.sh /x/cortex_pretool_enrich.sh",
+                          "bash /x/someone-elses-check.sh"])
+        moved = by_matcher.get("mcp__cortex__.*", [])
+        self.assertEqual([(h["command"], h.get("timeout")) for h in moved], [(enrich, 7)])   # one copy, its settings kept
 
 
 def _live_services_up():
@@ -1148,6 +1487,34 @@ class PlanLiveTests(unittest.TestCase):
                       lines)
         self.assertTrue(any(l.startswith("\u2699") for l in lines),
                         "lines after the plan line must still be printed")
+
+    def test_a_plan_made_in_a_worktree_is_found_from_that_worktree(self):
+        """The enrich hook files a worktree's plan under the main checkout's name, which need not appear in the
+        worktree's path: plans.sh must find it there too, and not in an unrelated repo."""
+        with tempfile.TemporaryDirectory() as d:
+            repo = os.path.join(d, "shopwt-main")
+            git = lambda *a: subprocess.run(["git", *a], capture_output=True, check=True, env=GIT_ENV)
+            git("init", "-q", repo)
+            git("-C", repo, "-c", "user.email=t@example.org", "-c", "user.name=t",
+                "commit", "-q", "--allow-empty", "-m", "init")
+            worktree = os.path.join(d, "feature-x")
+            git("-C", repo, "worktree", "add", "-q", worktree)
+            other = os.path.join(d, "unrelated")
+            git("init", "-q", other)
+            P.create("Worktree plan zx", project="shopwt-main", items="- [ ] first step")
+            for cwd, expected in ((repo, True), (worktree, True), (other, False)):
+                rc, out = self._hook(json.dumps({"prompt": "hello", "cwd": cwd}))
+                with self.subTest(cwd=os.path.basename(cwd)):
+                    self.assertEqual(rc, 0)
+                    self.assertEqual("Worktree plan zx" in out, expected)
+
+    def test_a_very_long_prompt_still_gets_the_plans(self):
+        """The hook's input comes in on its own file handle: a pasted prompt over the per-argument size limit must
+        not stop the hook."""
+        P.create("Long prompt plan zq", project="cortexproj", items="- [ ] first")
+        rc, out = self._hook(json.dumps({"prompt": "hello " + "x" * 200_000, "cwd": "/somewhere/cortexproj"}))
+        self.assertEqual(rc, 0)
+        self.assertIn("Long prompt plan zq", out)
 
     def test_hook_end_to_end(self):
         P.create("Cortex plan storage", project="cortexproj",

@@ -7,7 +7,8 @@ alone so other kinds of memory cannot crowd it out. Before this, every rule memo
 CORTEX_RECALL_SCOPE_RULES=0 turns the gate off.
 
 Since 2026-11-30 the rules take at most about 60% of the first prompt's budget (CORTEX_RECALL_RULE_SHARE) while the
-current project's context and references wait; what those do not need goes back to the rules.
+current project's context and references wait; what those do not need goes back to the rules. The whole context fits
+under CONTEXT_LIMIT, since Claude Code replaces a hook's context over 10,000 characters by a file path and a preview.
 
 The hook runs for real against a stand-in chromadb first on the path, so the real store is never reached.
 """
@@ -25,7 +26,8 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 STANDIN = textwrap.dedent('''\
     import json, os
     BULK = int(os.environ.get("STANDIN_BULK") or 0)      # long untagged rules first in get order: they fill the budget
-    MEMS = [("m_bulk_%d" % i, "feedback", "", "a long untagged rule " + "x" * 600) for i in range(BULK)] + [
+    CHAR = os.environ.get("STANDIN_BULK_CHAR") or "x"    # an emoji counts twice in the host's length
+    MEMS = [("m_bulk_%d" % i, "feedback", "", "a long untagged rule " + CHAR * 600) for i in range(BULK)] + [
         ("m_untagged", "feedback", "", "an untagged rule"),
         ("m_profile", "user", "", "who the owner is: far from any prompt, so not among the rule-only query's hits"),
         ("m_global", "feedback", "global", "a rule tagged global"),
@@ -43,6 +45,19 @@ STANDIN = textwrap.dedent('''\
     FILL = int(os.environ.get("STANDIN_FILL") or 0)    # one more untagged rule of this many characters, after the bulk
     if FILL:
         MEMS.append(("m_fill", "feedback", "", "f" * FILL))
+    if os.environ.get("STANDIN_SHORT_REF"):     # a short current-project reference, after the long project memories
+        MEMS.append(("m_shortref", "reference", "proj-here", "a short reference"))
+    if os.environ.get("STANDIN_SUBSTRING"):     # a rule and a decision whose project is only part of a folder's name
+        MEMS.append(("m_sub", "feedback", "here", "a rule tagged with part of the folder's name, far from the prompt"))
+        MEMS.append(("m_subproj", "project", "here", "a decision tagged with part of the folder's name"))
+    if os.environ.get("STANDIN_API"):           # a rule of a project named "api", far from the prompt
+        MEMS.append(("m_api", "feedback", "api", "a rule of the api project"))
+    if os.environ.get("STANDIN_EVAL"):          # an agent evaluation, never shown
+        MEMS.append(("m_eval", "agent_eval", "", "an agent's evaluation"))
+    if os.environ.get("STANDIN_EMPTY"):         # a healthy store with no memories at all
+        MEMS = []
+    if os.environ.get("STANDIN_ONLY"):          # keep only these memories
+        MEMS = [m for m in MEMS if m[0] in os.environ["STANDIN_ONLY"].split(",")]
     if os.environ.get("STANDIN_NO_OTHER"):      # a store with no rule tagged for another project
         MEMS = [m for m in MEMS if m[2] not in ("proj-other", "proj-third")]
     # the distances the rule-only query answers; a rule missing here is not among its hits
@@ -53,8 +68,12 @@ STANDIN = textwrap.dedent('''\
         def count(self):
             return len(MEMS)
         def get(self, include=None, **kw):
-            return {"ids": [m[0] for m in MEMS], "documents": [m[3] for m in MEMS],
-                    "metadatas": [dict({"type": m[1]}, **({"project": m[2]} if m[2] else {})) for m in MEMS]}
+            rows = MEMS
+            if os.environ.get("STANDIN_LATE_LOCAL") and include == ["metadatas"]:
+                # a metadata-only read made before another session stored this project's first memories
+                rows = [m for m in MEMS if m[2] != "proj-here"]
+            return {"ids": [m[0] for m in rows], "documents": [m[3] for m in rows],
+                    "metadatas": [dict({"type": m[1]}, **({"project": m[2]} if m[2] else {})) for m in rows]}
         def query(self, **kw):
             if os.environ.get("STANDIN_QUERY_FAILS"):
                 raise RuntimeError("a stand-in query that fails")
@@ -79,6 +98,31 @@ STANDIN = textwrap.dedent('''\
     def PersistentClient(**kw):
         return _Client()
     ''')
+
+_SRC = open(os.path.join(ROOT, "recall.sh")).read()
+_m = re.search(r"CONTEXT_LIMIT = (\d+)", _SRC)
+CONTEXT_LIMIT = int(_m.group(1)) if _m else 9500
+_m = re.search(r"NOTICE_RESERVE = (\d+)", _SRC)
+NOTICE_RESERVE = int(_m.group(1)) if _m else 400
+# the memories' budget in these tests: no inventory and no settings line in the test home; the title names proj-here
+BUDGET = CONTEXT_LIMIT - NOTICE_RESERVE - (len("[cortex] Session context for: proj-here") + 1)
+RULES_AT_60 = BUDGET - int(BUDGET * 0.4)        # the rules' share, their header included, when others need 40%
+
+
+HOST_LIMIT = 10_000    # Claude Code's own cap on one hook's additionalContext (hooks docs); never read from recall.sh
+PROMISED = 9_500       # the README's promise for the whole first-prompt context
+
+
+# git for test fixtures, with no global or system config (a developer's signing or hooks setting must not apply)
+# (and a HOME with no config in it, since git before 2.32 ignores GIT_CONFIG_GLOBAL)
+_NO_GIT_HOME = os.path.join(tempfile.gettempdir(), "cortex-tests-no-git-config")
+GIT_ENV = dict(os.environ, GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", HOME=_NO_GIT_HOME,
+               XDG_CONFIG_HOME=_NO_GIT_HOME)
+
+
+def utf16_len(text):
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
+
 
 NAMES = ("m_profile", "m_untagged", "m_global", "m_here", "m_far", "m_close", "m_userfar", "m_ref_other")
 
@@ -105,6 +149,8 @@ class RuleMemoriesOnTheFirstPrompt(unittest.TestCase):
                    CORTEX_CONFIG=os.path.join(self.tmp, "no-config.json"),
                    STANDIN_DIST=json.dumps(dist) if dist else "",        # empty: the stand-in's default distances
                    STANDIN_QUERY_FAILS="", STANDIN_RULE_QUERY_FAILS="", STANDIN_GENERAL_DIST="", STANDIN_BULK="", STANDIN_NO_OTHER="", STANDIN_PROJ_MEMS="", STANDIN_PROJ_REFS="", STANDIN_FILL="",
+                   STANDIN_BULK_CHAR="", STANDIN_SHORT_REF="", STANDIN_SUBSTRING="", STANDIN_ONLY="",
+                   STANDIN_API="", STANDIN_EVAL="", STANDIN_EMPTY="", STANDIN_LATE_LOCAL="",
                    CORTEX_RECALL_RULE_SHARE="",
                    CORTEX_RECALL_SCOPE_RULES="")
         env.update(extra_env)
@@ -173,13 +219,13 @@ class RuleMemoriesOnTheFirstPrompt(unittest.TestCase):
         self.assertIn("m_profile", self.included(ctx))                  # the profile still leads
 
     def test_rules_take_at_most_their_share_while_project_memories_wait(self):
-        # ten project memories need more than 40% of the 13,300-character budget: the rules stop at 60% (7,980
-        # characters, their header included) and fill it to within one bulk entry (about 625 characters)
+        # ten project memories need more than 40% of the budget: the rules stop at 60% (their header included) and fill
+        # it to within one bulk entry (about 625 characters); the project memories take the room kept for them
         ctx = self.context("please fix the plotting script", STANDIN_BULK="30", STANDIN_PROJ_MEMS="10")
         rules = ctx.split("== Profile & Rules ==\n", 1)[1].split("\n\n== ", 1)[0]
-        self.assertLessEqual(len(rules), 7980)
-        self.assertGreater(len(rules), 7980 - 650)
-        self.assertGreaterEqual(len(re.findall(r"\] m_proj_\d+ \[proj-here\]:", ctx)), 7)
+        self.assertLessEqual(len(rules), RULES_AT_60)
+        self.assertGreater(len(rules), RULES_AT_60 - 650)
+        self.assertGreaterEqual(len(re.findall(r"\] m_proj_\d+ \[proj-here\]:", ctx)), int(BUDGET * 0.4) // 650)
 
     def test_what_project_memories_need_includes_their_section_header(self):
         # one project memory, and rules that pack their share to within a few characters: the project's section
@@ -220,13 +266,126 @@ class RuleMemoriesOnTheFirstPrompt(unittest.TestCase):
                 ctx = self.context("please fix the plotting script", STANDIN_BULK="30", STANDIN_PROJ_MEMS="30",
                                    CORTEX_RECALL_RULE_SHARE=value)
                 rules = ctx.split("== Profile & Rules ==\n", 1)[1].split("\n\n== ", 1)[0]
-                self.assertGreater(len(rules), 7980 - 650)             # the default 60%, not the value given
+                self.assertGreater(len(rules), RULES_AT_60 - 650)      # the default 60%, not the value given
 
     def test_rules_get_back_what_other_memories_do_not_need(self):
         # no project context to make room for: the rules may use the rest of the budget. Each bulk entry is about 625
-        # characters; a strict 60% of the 13,300-character budget would hold about 12 of them
+        # characters; a strict 60% of the budget would hold about RULES_AT_60 // 625 of them
         ctx = self.context("please fix the plotting script", STANDIN_BULK="30")
-        self.assertGreaterEqual(len(re.findall(r"\] m_bulk_\d+:", ctx)), 16, ctx[-300:])
+        self.assertGreater(len(re.findall(r"\] m_bulk_\d+:", ctx)), RULES_AT_60 // 625 + 2, ctx[-300:])
+
+    def test_the_whole_context_fits_the_hosts_limit(self):
+        # over the limit, Claude Code would show the model a file path and the first 2,000 characters: rules, an
+        # oversized skill list, emoji (two units each in the host's count) and project memories must fit together,
+        # with the current project's memories still in
+        commands = os.path.join(self.home, ".claude", "commands")
+        os.makedirs(commands)
+        for n in range(80):
+            with open(os.path.join(commands, f"skill-{n:02d}.md"), "w") as fh:
+                fh.write("---\ndescription: " + "a long description of what this skill does " * 3 + "\n---\n")
+        ctx = self.context("please fix the plotting script", STANDIN_BULK="30", STANDIN_PROJ_MEMS="10",
+                           STANDIN_BULK_CHAR="\U0001F600")
+        self.assertLessEqual(utf16_len(ctx), PROMISED)
+        self.assertLess(utf16_len(ctx), HOST_LIMIT)
+        self.assertRegex(ctx, r"\] m_proj_0 \[proj-here\]:")
+        self.assertRegex(ctx, r"\[cortex\] \d+ more agents and skills are not listed here\.")
+        self.assertRegex(ctx, r"Showing \d+/\d+ memories")
+
+    def test_a_shorter_entry_still_fits_after_one_that_does_not(self):
+        # a long project memory that does not fit what is left must not stop a short reference after it
+        ctx = self.context("please fix the plotting script", STANDIN_BULK="30", STANDIN_PROJ_MEMS="30",
+                           STANDIN_SHORT_REF="1")
+        self.assertRegex(ctx, r"\] m_shortref \[proj-here\]:")
+        self.assertNotRegex(ctx, r"\] m_proj_29 \[proj-here\]:")      # the long ones really ran out of room
+
+    def test_a_rule_tagged_with_part_of_a_folder_name_is_gated(self):
+        # "here" is inside "proj-here" but is not a folder of the cwd: it is another project's rule, held back
+        ctx = self.context("please fix the plotting script", STANDIN_SUBSTRING="1")
+        self.assertNotIn("] m_sub:", ctx)
+        self.assertIn("m_here", self.included(ctx))                       # the whole folder name still counts
+        # one definition of "this project" for the whole first prompt: the title and the project tiers agree
+        self.assertEqual(ctx.splitlines()[0], "[cortex] Session context for: proj-here")
+        self.assertNotIn("] m_subproj", ctx)
+
+    def test_a_worktree_beside_the_repo_keeps_the_repos_rules(self):
+        # a linked worktree's folder need not carry the repo's name: m_here (tagged proj-here, far from the prompt)
+        # is still this project's rule there
+        git = lambda *a: subprocess.run(["git", *a], capture_output=True, check=True, env=GIT_ENV)
+        git("init", "-q", self.cwd)
+        git("-C", self.cwd, "-c", "user.email=t@example.org", "-c", "user.name=t",
+            "commit", "-q", "--allow-empty", "-m", "init")
+        worktree = os.path.join(self.tmp, "work", "proj-here-feature")
+        git("-C", self.cwd, "worktree", "add", "-q", worktree)
+        self.cwd = worktree
+        ctx = self.context("please fix the plotting script", {"m_here": 0.9, "m_far": 0.9}, STANDIN_PROJ_MEMS="1")
+        self.assertIn("m_here", self.included(ctx))
+        self.assertNotIn("m_far", self.included(ctx))
+        # the same definition names the title and fills the project tier there
+        self.assertEqual(ctx.splitlines()[0], "[cortex] Session context for: proj-here")
+        self.assertRegex(ctx, r"== Project Context ==\n.*\] m_proj_0 \[proj-here\]:")
+
+    def test_the_first_prompt_reads_its_projects_with_its_memories(self):
+        # a memory stored between two reads must not be a candidate whose project was never seen: the first prompt
+        # takes "this project" from the same read as its memories
+        ctx = self.context("please fix the plotting script", {"m_here": 0.9, "m_far": 0.9}, STANDIN_LATE_LOCAL="1",
+                           STANDIN_PROJ_MEMS="1")
+        self.assertIn("m_here", self.included(ctx))
+        self.assertEqual(ctx.splitlines()[0], "[cortex] Session context for: proj-here")
+        self.assertRegex(ctx, r"\] m_proj_0 \[proj-here\]:")
+
+    def test_the_first_prompt_works_where_python_has_no_pwd_module(self):
+        # pwd is Unix only (Windows Python lacks it): only the login lookup may need it, never folder matching
+        with open(os.path.join(self.tmp, "standin", "sitecustomize.py"), "w") as fh:
+            fh.write("import sys\n"
+                     "class _NoPwd:\n"
+                     "    def find_spec(self, name, path=None, target=None):\n"
+                     "        if name == 'pwd':\n"
+                     "            raise ImportError('no pwd module here')\n"
+                     "sys.modules.pop('pwd', None)\n"
+                     "sys.meta_path.insert(0, _NoPwd())\n")
+        ctx = self.context("please fix the plotting script", STANDIN_PROJ_MEMS="1")
+        self.assertRegex(ctx, r"\] m_proj_0 \[proj-here\]:")
+
+    def test_an_empty_store_still_shows_the_skill_list(self):
+        commands = os.path.join(self.home, ".claude", "commands")
+        os.makedirs(commands)
+        with open(os.path.join(commands, "hello.md"), "w") as fh:
+            fh.write("---\ndescription: say hello\n---\n")
+        ctx = self.context("please fix the plotting script", STANDIN_EMPTY="1")
+        self.assertIn("/hello", ctx)
+
+    def test_a_backslash_is_part_of_a_folder_name_on_posix(self):
+        # on Linux "rapid\api" is one folder: a far rule tagged "api" is another project's and stays out
+        self.cwd = os.path.join(self.tmp, "work", "rapid\\api")
+        os.makedirs(self.cwd)
+        ctx = self.context("please fix the plotting script", STANDIN_API="1")
+        self.assertNotIn("] m_api:", ctx)
+
+    def test_a_skill_list_alone_still_reaches_the_session(self):
+        commands = os.path.join(self.home, ".claude", "commands")
+        os.makedirs(commands)
+        with open(os.path.join(commands, "hello.md"), "w") as fh:
+            fh.write("---\ndescription: say hello\n---\n")
+        ctx = self.context("please fix the plotting script", STANDIN_EVAL="1", STANDIN_ONLY="m_eval")
+        self.assertIn("[cortex] Skills:", ctx)
+        self.assertIn("/hello", ctx)
+
+    def test_a_very_long_prompt_still_gets_its_context(self):
+        # the hook's input comes in on its own file handle: a pasted prompt over the per-argument size limit must not
+        # stop the hook
+        ctx = self.context("please fix the plotting script " + "x" * 200_000)
+        self.assertTrue({"m_untagged", "m_global", "m_here"} <= self.included(ctx))
+
+    def test_just_under_the_cut_off_counts_and_the_cut_off_does_not(self):
+        # the same "under" as later prompts' gate: 0.40 (0.48 for a remember prompt) is already too far
+        for prompt, cut in (("please fix the plotting script", 0.40), ("do you remember the plotting fix", 0.48)):
+            with self.subTest(prompt=prompt):
+                self.assertIn("m_close", self.included(self.context(prompt, {"m_close": cut - 0.001, "m_far": 0.9})))
+                self.assertNotIn("m_close", self.included(self.context(prompt, {"m_close": cut, "m_far": 0.9})))
+
+    def test_the_held_back_notice_shows_when_nothing_else_does(self):
+        ctx = self.context("please fix the plotting script", STANDIN_ONLY="m_far")
+        self.assertIn("1 rule memory tagged for another project was held back", ctx)
 
     def test_without_its_own_query_a_rule_falls_back_to_the_general_querys_distance(self):
         got = self.included(self.context("please fix the plotting script", STANDIN_RULE_QUERY_FAILS="1",

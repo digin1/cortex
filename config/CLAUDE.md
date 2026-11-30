@@ -40,7 +40,7 @@ A persistent vector memory system (cortex) is available via MCP tools. It stores
 
 ## Specialized Agents
 
-Project-specific agents are available in `.claude/agents/`. Global agents in `~/.claude/agents/`. The first-message recall hook injects the full inventory (name + description) so you know what's available.
+Project-specific agents are available in `.claude/agents/`. Global agents in `~/.claude/agents/`. The first-message recall hook injects the inventory (name + description, as much as fits its share) so you know what's available.
 
 - **Prefer specialized agents** over general-purpose when a task matches an agent's description — they have domain knowledge and cortex memories injected via the SubagentStart hook.
 - Agents are also auto-created from session patterns at session end (via learn.sh). Duplicate detection via semantic similarity (cosine distance < 0.55) prevents redundancy.
@@ -71,7 +71,7 @@ When you spot a recurring pattern that would benefit from a specialized agent, c
 
 ## Skills (Slash Commands)
 
-Skills are slash-command `.md` files in `.claude/commands/` (project) or `~/.claude/commands/` (global). The first-message recall hook injects the full inventory so you know what's available.
+Skills are slash-command `.md` files in `.claude/commands/` (project) or `~/.claude/commands/` (global). The first-message recall hook injects the inventory (as much as fits its share) so you know what's available.
 
 - **Use skills proactively** — when a task matches an available skill, suggest or invoke it.
 - Skills are also auto-discovered from project tech stacks on session start, and improved at session end via learn.sh.

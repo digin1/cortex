@@ -11,12 +11,13 @@
 #
 # Exits 0 with no output on any failure: a dead plan store never blocks a prompt.
 
-INPUT=$(cat)
 # Import the plans library that sits next to this script, not a fixed install path, so
 # the code under test is the code that runs.
 CORTEX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-/usr/bin/python3 -W ignore - "$INPUT" "$CORTEX_DIR" 2>/dev/null <<'PYEOF'
+# The hook's input comes in on fd 3, not as an argument: a long pasted prompt could pass the per-argument size limit
+# and stop Python from starting at all. The heredoc on stdin is the program.
+/usr/bin/python3 -W ignore - "$CORTEX_DIR" 3<&0 2>/dev/null <<'PYEOF'
 import sys, json, os, warnings
 warnings.filterwarnings("ignore")
 os.environ["ONNXRUNTIME_DISABLE_TELEMETRY"] = "1"
@@ -32,7 +33,7 @@ try:
         onnxruntime.set_default_logger_severity(3)
     except Exception:
         pass
-    cortex_dir = sys.argv[2] if len(sys.argv) > 2 else os.path.expanduser("~/.claude/skills/cortex")
+    cortex_dir = sys.argv[1] if len(sys.argv) > 1 else os.path.expanduser("~/.claude/skills/cortex")
     sys.path.insert(0, cortex_dir)
     sys.path.insert(0, os.path.join(cortex_dir, "lib"))
     import plans as P
@@ -41,9 +42,9 @@ except Exception:
 finally:
     os.dup2(_fd, 2); os.close(_fd)
 
-raw = sys.argv[1] if len(sys.argv) > 1 else ""
 try:
-    d = json.loads(raw)
+    with os.fdopen(3, "r", encoding="utf-8", errors="replace") as _hook_input:
+        d = json.load(_hook_input)
 except Exception:
     d = {}
 if not isinstance(d, dict):
@@ -86,15 +87,26 @@ def is_first_message(path):
 def detect_projects(cwd):
     """Scope from cwd: a plan for one repo must not appear while working in another.
 
-    Matched on whole path components, not substrings (as reminders.sh does), so a
-    project named "api" does not surface inside ".../rapid-api-docs"."""
+    Matched on whole path components, not substrings (as recall.sh's first prompt does; reminders.sh still uses a
+    substring), so a project named "api" does not surface inside ".../rapid-api-docs"."""
     if not cwd:
         return set()
     try:
-        known = {r.get("project", "") for r in P.list_plans(status="open") if r.get("project")}
+        known = {r.get("project", "") for r in P.list_plans(status="open", limit=None) if r.get("project")}
     except Exception:
         return set()
-    parts = {c.lower() for c in cwd.replace("\\", "/").split("/") if c}
+    try:
+        from plan_scope import folder_names, repo_name
+    except Exception:
+        return set()
+    parts = folder_names(cwd)       # a backslash splits folders only on Windows
+    # The repo's own name too, as the enrich hook names a plan (lib/plan_scope.py): a plan made in a linked
+    # worktree belongs to the main checkout, whose name need not appear in the worktree's path. Git is asked only
+    # when an open plan's project is not already a folder of the cwd, the one case the answer can change.
+    if any(p.lower() not in parts for p in known):
+        name = repo_name(cwd)       # never raises
+        if name:
+            parts.add(name.lower())
     return {p for p in known if p.lower() in parts}
 
 

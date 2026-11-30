@@ -416,6 +416,19 @@ for t in test_memory_hygiene test_public_text; do
 done
 
 ###############################################################################
+# 10. The first prompt's recall (size cap, rule gate) and compact_save's project line, both against stand-ins
+###############################################################################
+
+for t in test_recall_scope test_compact_save; do
+    T_OUT=$(LD_LIBRARY_PATH="" /usr/bin/python3 -W ignore "$VMEM_DIR/tests/$t.py" 2>&1)
+    if [ $? -eq 0 ]; then
+        pass "tests/$t.py — $(echo "$T_OUT" | grep -E '^Ran ')$(echo "$T_OUT" | grep -q 'skipped=' && echo ' (some SKIPPED)')"
+    else
+        fail "tests/$t.py" "$(echo "$T_OUT" | grep -E '^(FAIL|ERROR):' | head -5 | tr '\n' ';')"
+    fi
+done
+
+###############################################################################
 # Summary
 ###############################################################################
 
