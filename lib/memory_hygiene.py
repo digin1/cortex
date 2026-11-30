@@ -89,7 +89,51 @@ def skip_folders():
     if not isinstance(value, list) or not all(isinstance(v, str) and v.startswith("/") and v == v.strip()
                                               and "\0" not in v for v in value):
         return None, "%s in %s is not a list of absolute folders" % (SKIP_KEY, path)
-    return BUILTIN_SKIP + tuple("/" + os.path.normpath(v).lstrip("/") for v in value), None   # normpath keeps "//x"
+    listed = tuple("/" + os.path.normpath(v).lstrip("/") for v in value)   # normpath keeps "//x"
+    # each also by its real name, the links in its parent resolved: _probe compares real paths (review round 8)
+    real = (_real_parent(f, BUILTIN_SKIP + tuple(o for o in listed if o != f)) for f in listed)
+    return BUILTIN_SKIP + listed + tuple(r for r in real if r), None
+
+
+def _walk(parts, folders, done="/"):
+    """(the real path of parts below done, None) with every link resolved, looking one part at a time with os.lstat
+    and os.readlink and checking the path so far against folders before each look; (None, "inside") when it leads into
+    one of them, (None, "gone") when a part is not there or cannot be looked at, or links loop. done holds no links."""
+    todo, links = list(parts), 0
+    while todo:
+        part = todo.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            done = os.path.dirname(done)         # done holds no links, so its parent is the real one
+            continue
+        here = os.path.join(done, part)
+        if _in_folder(here, folders):
+            return None, "inside"
+        try:
+            if not stat.S_ISLNK(os.lstat(here).st_mode):
+                done = here
+                continue
+            links += 1
+            if links > MAX_LINKS:
+                return None, "gone"              # a loop: os.path.exists says not there too
+            target = os.readlink(here)
+        except (OSError, ValueError):
+            return None, "gone"                  # as os.path.exists: anything it cannot look at is not there
+        todo = target.split("/") + todo          # an absolute target starts again from the top
+        if target.startswith("/"):
+            done = "/"
+    return done, None
+
+
+def _real_parent(folder, others):
+    """folder by its real name (the links in its parent resolved), or None when that is how it is written or cannot be
+    found out. Only the parent's parts are looked at, never the folder itself (a mount that may hang), and none inside
+    another listed folder. A folder that is itself a link is not followed: list its target too."""
+    parent, name = os.path.split(folder)
+    done, _why = _walk(parent.split("/")[1:], others)
+    real = os.path.join(done, name) if done else None
+    return real if real and real != folder else None
 
 
 def _key(path):
@@ -112,32 +156,8 @@ def _probe(path, folders):
     os.readlink (which reads a link, not what it points to), and checks the path so far against the folders before
     every look: a symlink that leads into a folder is never followed, wherever it sits. path is absolute and
     normalised."""
-    done, todo, links = "/", path.split("/")[1:], 0
-    while todo:
-        part = todo.pop(0)
-        if part in ("", "."):
-            continue
-        if part == "..":
-            done = os.path.dirname(done)         # done holds no links, so its parent is the real one
-            continue
-        here = os.path.join(done, part)
-        if _in_folder(here, folders):
-            return None
-        try:
-            mode = os.lstat(here).st_mode
-            if not stat.S_ISLNK(mode):
-                done = here
-                continue
-            links += 1
-            if links > MAX_LINKS:
-                return False                     # a loop: os.path.exists says not there too
-            target = os.readlink(here)
-        except (OSError, ValueError):
-            return False                         # as os.path.exists: anything it cannot look at is not there
-        todo = target.split("/") + todo          # an absolute target starts again from the top
-        if target.startswith("/"):
-            done = "/"
-    return True
+    done, why = _walk(path.split("/")[1:], folders)
+    return True if done else (None if why == "inside" else False)
 
 
 def get_all_memories(col):

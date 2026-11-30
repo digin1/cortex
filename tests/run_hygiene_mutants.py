@@ -21,12 +21,10 @@ USER_BASE = os.environ.get("PYTHONUSERBASE") or site.getuserbase()     # read be
 MUTANTS = [  # (name, old, new): old must be found exactly once
     ("a '..' reaches a skipped folder",
      "            path = os.path.normpath(path)        # so a '..' cannot lead into a skipped folder\n", ""),
-    ("the user's skip folders not read",
-     '    return BUILTIN_SKIP + tuple("/" + os.path.normpath(v).lstrip("/") for v in value), None',
+    ("the user's skip folders not read", '    return BUILTIN_SKIP + listed + tuple(r for r in real if r), None',
      "    return BUILTIN_SKIP, None"),
-    ("a '//' folder in the config not matched",
-     '    return BUILTIN_SKIP + tuple("/" + os.path.normpath(v).lstrip("/") for v in value), None',
-     "    return BUILTIN_SKIP + tuple(os.path.normpath(v) for v in value), None"),
+    ("a folder not also listed by its real name", '    return BUILTIN_SKIP + listed + tuple(r for r in real if r), None',
+     "    return BUILTIN_SKIP + listed, None"),
     ("the skipped folder itself looked at", "    return any(path == f or path.startswith(", "    return any(path.startswith("),
     ("the container folders not skipped", 'BUILTIN_SKIP = ("/app", "/dev")', "BUILTIN_SKIP = ()"),
     ("an unreadable config taken as empty",
@@ -47,7 +45,7 @@ MUTANTS = [  # (name, old, new): old must be found exactly once
     ("a symlink followed into a skipped folder", "            if _probe(path, folders) is False:",
      "            if not os.path.exists(path):"),
     ("a link's target not checked against the folders",
-     "        here = os.path.join(done, part)\n        if _in_folder(here, folders):\n            return None\n",
+     '        here = os.path.join(done, part)\n        if _in_folder(here, folders):\n            return None, "inside"\n',
      "        here = os.path.join(done, part)\n"),
     ("a relative link resolved from the top", '        if target.startswith("/"):\n            done = "/"\n',
      '        done = "/"\n'),
@@ -65,7 +63,8 @@ MUTANTS = [  # (name, old, new): old must be found exactly once
 ]
 # (no planted bug for a skip folder of "/" or for a folder whose name merely starts like a skipped one: both would only
 # skip more, never look anywhere new; and none for phase_path_validation's own early skip, which _probe repeats on every
-# part of the path, so removing it changes nothing a test can see)
+# part of the path, so removing it changes nothing a test can see; and none for the "//" a folder keeps through normpath
+# since round 8: the folder is also listed by its real name, which has one slash, so that alone already matches)
 
 
 def run_tests(copy, d):

@@ -12,10 +12,11 @@ Three things are checked, file names included:
 - what is staged, which is what the next commit takes (a staged line cleaned only in the working tree is still there);
 - what a push of HEAD to the public remote would send (origin; CORTEX_PUBLIC_REMOTE names another): every file in
   every commit on HEAD that the public remote's branches, as last fetched, do not have, whole (an empty or binary
-  file, a merge's result and a name git would quote are all included), and those commits' messages. Another remote's
+  file, a merge's result and a name git would quote are all included), those commits' messages, and their authors'
+  and committers' names and addresses. Another remote's
   branches never count as sent; with no branch of the public remote at all, the whole history is checked.
-Run it before every push, after a fetch. A git command that fails is an error, never a skip; only a folder that is not
-a git checkout of its own skips the checks that need one. Only a push of HEAD is covered: a tag or another branch
+Run it before every push, after a fetch. A git command that fails is an error, never a skip; only a folder with no
+.git of its own skips the checks that need one. Only a push of HEAD is covered: a tag or another branch
 pushed by name is not.
 
 Local file: {"forbidden": [["what it names", "pattern"], ...], "allowed": [["file", "exact text", "why"], ...]}
@@ -38,7 +39,7 @@ LOCAL = os.environ.get("CORTEX_PUBLIC_GUARD") or os.path.expanduser("~/.claude/.
 REMOTE = os.environ.get("CORTEX_PUBLIC_REMOTE") or "origin"
 
 GENERIC = [  # safe to publish: (what it names, pattern; case is ignored)
-    ("a real home folder", r"(?<![\w.\-/])/home/(?!YOUR_USERNAME(?![\w.\-]))\w"),   # where a path starts, not inside one
+    ("a real home folder", r"(?<![\w.\-/])/home/(?!YOUR_USERNAME(?![\w-]|\.\w))\w"),   # where a path starts, not inside one
 ]
 
 
@@ -78,10 +79,13 @@ def _git(*args):
 
 
 def _checkout():
-    """Skip when ROOT is not a git checkout of its own (a copy unpacked from an archive publishes nothing from here)."""
-    r = subprocess.run(["git", "-C", ROOT, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
-    if r.returncode != 0 or os.path.realpath(r.stdout.strip()) != os.path.realpath(ROOT):
+    """Skip only when ROOT is not a git checkout of its own: no .git there (a copy unpacked from an archive publishes
+    nothing from here). Git failing on a checkout, or putting its top elsewhere, is an error, never a skip."""
+    if not os.path.lexists(os.path.join(ROOT, ".git")):
         raise unittest.SkipTest("not a git checkout of its own: nothing is published from here")
+    top = _git("rev-parse", "--show-toplevel").strip()
+    if os.path.realpath(top) != os.path.realpath(ROOT):
+        raise AssertionError("git puts this checkout's top at %s, not here" % top)
 
 
 def published_files():
@@ -162,19 +166,22 @@ def unpushed_commits():
     fetched); all of it when REMOTE has no branch. Another remote's branches never count as sent."""
     _checkout()
     if subprocess.run(["git", "-C", ROOT, "rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode:
-        return []                                    # no commit yet: nothing to push
+        return []                    # a branch with no commit yet: nothing to push (a HEAD git cannot read at all
+                                     # stopped _checkout already)
     have = _git("for-each-ref", "--format=%(objectname)", "refs/remotes/%s/" % REMOTE).split()
     return _git("rev-list", "HEAD", *(["--not"] + have if have else [])).split()
 
 
 def unpushed_lines():
-    """{name: [line, ...]} of what a push would send: every file in each unpushed commit's tree, whole, and the
-    commits' messages under "(commit message)"."""
+    """{name: [line, ...]} of what a push would send: every file in each unpushed commit's tree, whole, the commits'
+    messages under "(commit message)", and their authors and committers, names and addresses, under
+    "(commit author)"."""
     commits = unpushed_commits()
-    lines = {"(commit message)": []}
+    lines = {"(commit message)": [], "(commit author)": []}
     entries = set()
     for c in commits:
         lines["(commit message)"].extend(_git("show", "-s", "--format=%B", c).splitlines())
+        lines["(commit author)"].extend(_git("show", "-s", "--format=%an <%ae>%n%cn <%ce>", c).splitlines())
         for entry in _git_bytes("ls-tree", "-r", "-z", c).split(b"\0"):
             if entry:
                 head, raw = entry.split(b"\t", 1)
@@ -257,7 +264,7 @@ class PublicText(unittest.TestCase):
     def test_a_home_folder_whose_name_starts_with_a_digit_or_underscore_is_found(self):
         home = "/home/"                                  # put together, so this file names no home folder itself
         for line, hits in ((home + "123example/work", 1), (home + "_example/work", 1), (home + "YOUR_USERNAME/work", 0),
-                           (home + "YOUR_USERNAMEx/work", 1)):
+                           (home + "YOUR_USERNAMEx/work", 1), ("see " + home + "YOUR_USERNAME.", 0)):
             with self.subTest(line=line):
                 self.assertEqual(len(findings(GENERIC, [], {"README.md": [line]})), hits)
 
@@ -291,8 +298,8 @@ class ScratchRepo(unittest.TestCase):
         global ROOT
         ROOT = self.saved_root
 
-    def git(self, *args):
-        subprocess.run(["git", "-C", self.d, "-c", "user.email=t@example.org", "-c", "user.name=t",
+    def git(self, *args, email="t@example.org"):
+        subprocess.run(["git", "-C", self.d, "-c", "user.email=" + email, "-c", "user.name=t",
                         "-c", "commit.gpgsign=false"] + list(args), check=True, capture_output=True)
 
     def write(self, rel, data):
@@ -369,6 +376,31 @@ class ScratchRepo(unittest.TestCase):
         self.write("README.md", "runs on a host\n")       # cleaned in the working tree only
         self.assertEqual(findings(self.HOST, []), [])
         self.assertEqual(self.names(findings(self.HOST, [], index_lines())), ["README.md"])
+
+    def test_a_checkout_git_cannot_read_is_an_error_not_a_skip(self):
+        # review round 8: any git failure on a real checkout used to read as "not a checkout" and skip every check
+        self.commit("base", README__md="base\n")
+        with open(os.path.join(self.d, ".git", "HEAD"), "w") as fh:
+            fh.write("garbage\n")
+        for check in (published_files, index_lines, unpushed_commits):
+            with self.subTest(check=check.__name__):
+                try:
+                    check()
+                except AssertionError:
+                    pass
+                except unittest.SkipTest:
+                    self.fail("a checkout git could not read was taken as a reason to skip")
+                else:
+                    self.fail("a checkout git could not read was read as if it were fine")
+
+    def test_an_unpushed_commits_author_is_checked(self):
+        # review round 8: a push publishes each commit's author and committer too
+        self.commit("base", README__md="base\n")
+        self.pushed()
+        self.write("README.md", "clean\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "clean", email="someone@xyzzy-host.example")
+        self.assertIn("(commit author)", self.names(findings(self.HOST, [], unpushed_lines())))
 
     def test_a_symlink_is_read_as_its_own_text_and_what_it_points_to_is_never_opened(self):
         self.commit("base", README__md="base\n")

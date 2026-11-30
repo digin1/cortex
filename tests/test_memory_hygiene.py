@@ -46,9 +46,15 @@ class DocumentedWriter(unittest.TestCase):
     def run_writer(self, config, key, value):
         import shlex
         import subprocess
+        home = tempfile.mkdtemp(prefix="cortex-writer-home-", dir="/tmp")   # never the real home: a writer that
+        self.addCleanup(shutil.rmtree, home, True)                          # ignored CORTEX_CONFIG would write there
+        os.makedirs(os.path.join(home, ".claude"))                          # (review round 8)
         script = self.writer().replace("KEY 'VALUE'", "%s %s" % (shlex.quote(key), shlex.quote(value)), 1)
-        return subprocess.run(["bash", "-c", script], env=dict(os.environ, CORTEX_CONFIG=config),
-                              capture_output=True, text=True, timeout=60)
+        r = subprocess.run(["bash", "-c", script], env=dict(os.environ, CORTEX_CONFIG=config, HOME=home),
+                           capture_output=True, text=True, timeout=60)
+        self.assertFalse(os.path.lexists(os.path.join(home, ".claude", ".cortex_config")),
+                         "the writer wrote the default config, not CORTEX_CONFIG")
+        return r
 
     def test_a_list_is_stored_as_given_and_the_rest_is_kept(self):
         d = tempfile.mkdtemp(prefix="cortex-writer-", dir="/tmp")
@@ -61,6 +67,24 @@ class DocumentedWriter(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         with open(config) as fh:
             self.assertEqual(json.load(fh), {"auto_skills": False, "hygiene_skip_paths": folders})
+
+    def test_a_linked_config_stays_a_link_and_keeps_its_mode(self):
+        # review round 8: os.replace put a plain 0600 file where a link to the config had been (a dotfiles setup)
+        d = tempfile.mkdtemp(prefix="cortex-writer-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "dotfiles"))
+        target = os.path.join(d, "dotfiles", "cortex_config.json")
+        with open(target, "w") as fh:
+            json.dump({"auto_skills": False}, fh)
+        os.chmod(target, 0o640)
+        link = os.path.join(d, "cortex_config.json")
+        os.symlink(target, link)
+        r = self.run_writer(link, "auto_agents", "false")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(os.path.islink(link))
+        with open(target) as fh:
+            self.assertEqual(json.load(fh), {"auto_skills": False, "auto_agents": False})
+        self.assertEqual(os.stat(target).st_mode & 0o777, 0o640)
 
     def test_a_config_that_is_not_an_object_is_left_alone(self):
         d = tempfile.mkdtemp(prefix="cortex-writer-", dir="/tmp")
@@ -185,6 +209,22 @@ class PathCheck(unittest.TestCase):
                                                    "or %s/table.csv" % deeper, "and %s is gone" % gone)
         self.assertEqual(self.in_mount(), [])
         self.assertEqual((flagged, stale), (1, {"m3": gone}))   # the links are not flagged, the gone file still is
+
+    def test_a_folder_listed_through_a_linked_parent_is_not_reached_by_its_real_name(self):
+        # review round 8: _probe compares the real path so far, but a folder listed through a linked parent (macOS's
+        # /tmp is one) never equals it, so a link to the folder's real name led in
+        real = os.path.join(self.tmp, "realroot")
+        os.makedirs(os.path.join(real, "mount"))
+        open(os.path.join(real, "mount", "table.csv"), "w").close()
+        os.symlink(real, os.path.join(self.tmp, "linkroot"))
+        self.mount = os.path.join(self.tmp, "linkroot", "mount")          # listed through the linked parent
+        alias = os.path.join(self.tmp, "alias")
+        os.symlink(os.path.join(real, "mount"), alias)                    # points at it by its real name
+        self.write_config({"hygiene_skip_paths": [self.mount]})
+        flagged, stale, _looked, _out = self.check("the table is %s/table.csv" % alias,
+                                                   "or %s/table.csv" % os.path.join(real, "mount"))
+        self.assertEqual(self.in_mount(), [])
+        self.assertEqual((flagged, stale), (0, {}))
 
     def test_a_symlink_outside_the_skipped_folders_is_still_followed(self):
         target = os.path.join(self.tmp, "real")

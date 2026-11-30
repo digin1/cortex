@@ -334,7 +334,7 @@ cat ~/.claude/.cortex_config 2>/dev/null || echo '{}'
 # '["/home/YOUR_USERNAME/nas"]' for hygiene_skip_paths (a ' inside it is written '\'')
 python3 - KEY 'VALUE' <<'PY'
 import json, os, sys, tempfile
-f = os.environ.get("CORTEX_CONFIG") or os.path.expanduser("~/.claude/.cortex_config")
+f = os.path.realpath(os.environ.get("CORTEX_CONFIG") or os.path.expanduser("~/.claude/.cortex_config"))
 try:
     with open(f) as fh:
         cfg = json.load(fh)
@@ -345,6 +345,10 @@ if not isinstance(cfg, dict):
     sys.exit("the cortex config is not a JSON object: not changed")
 cfg[sys.argv[1]] = json.loads(sys.argv[2])
 fd, tmp = tempfile.mkstemp(dir=os.path.dirname(f), prefix=".cortex_config.")
+try:
+    os.fchmod(fd, os.stat(f).st_mode & 0o7777)    # the config keeps its mode (a link is written through, above)
+except FileNotFoundError:
+    pass
 with os.fdopen(fd, "w") as out:
     json.dump(cfg, out, indent=2)
     out.write("\n")
