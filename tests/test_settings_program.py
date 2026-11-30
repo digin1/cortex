@@ -244,7 +244,11 @@ class SettingsProgramTest(unittest.TestCase):
                     return {"ids": ["m1"], "documents": [], "metadatas": []}
                 return {"ids": ["m1"], "documents": [None if MODE == "no-text" else "a rule kept for this test"],
                         "metadatas": [{"type": "feedback"}]}
+            queried = 0
             def query(self, **kw):
+                _Col.queried += 1
+                if MODE == "interrupt-query" and _Col.queried == 1:   # the first query only: the ranking step's
+                    raise KeyboardInterrupt
                 raise RuntimeError("a stand-in")
         class _Client:
             def heartbeat(self):
@@ -315,6 +319,13 @@ class SettingsProgramTest(unittest.TestCase):
         """Review round 4: an interrupt (KeyboardInterrupt) is a stop, not an error to show the settings
         line for: the hook ends as interrupted, with no answer."""
         p = self._standin_run("interrupt")
+        self.assertNotIn("Settings:", p.stdout)
+        self.assertNotEqual(p.returncode, 0)
+
+    def test_an_interrupt_while_the_first_prompt_is_ranked_is_not_turned_into_an_answer(self):
+        """Review round 5: the ranking step's bare except caught KeyboardInterrupt too, so an interrupt there
+        still ended in an answer with the settings line."""
+        p = self._standin_run("interrupt-query")
         self.assertNotIn("Settings:", p.stdout)
         self.assertNotEqual(p.returncode, 0)
 

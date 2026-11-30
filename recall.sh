@@ -43,7 +43,7 @@ raw = sys.argv[1] if len(sys.argv) > 1 else ""
 # Parse hook input
 try:
     d = json.loads(raw)
-except:
+except Exception:
     d = {}
 
 user_prompt = d.get("prompt", "") or d.get("content", "") or raw
@@ -81,7 +81,7 @@ def is_first_message(transcript_path):
             for line in f:
                 try:
                     entry = json.loads(line.strip())
-                except:
+                except Exception:
                     continue
                 msg = entry.get('message', entry)
                 if msg.get('role') != 'assistant':
@@ -94,7 +94,7 @@ def is_first_message(transcript_path):
                         if isinstance(part, dict) and part.get('type') == 'text':
                             if len(part.get('text', '')) > 10:
                                 return False
-    except:
+    except Exception:
         pass
     return True
 
@@ -245,7 +245,7 @@ if first_msg:
             sem_results = col.query(query_texts=[user_prompt[:400]], n_results=n_query)
             for i in range(len(sem_results["ids"][0])):
                 sem_distances[sem_results["ids"][0][i]] = sem_results["distances"][0][i]
-        except:
+        except Exception:
             pass
 
     # ── Step 2b: a rule memory tagged for another project comes in only on a close match ──
@@ -462,7 +462,7 @@ else:
                 for line in f:
                     try:
                         entry = json.loads(line.strip())
-                    except:
+                    except Exception:
                         continue
                     msg = entry.get('message', entry)
                     if msg.get('role') != 'assistant':
@@ -482,7 +482,7 @@ else:
                         last_assistant_msgs.append(text[:300])
             if last_assistant_msgs:
                 assistant_context = ' '.join(last_assistant_msgs[-2:])[:500]
-        except:
+        except Exception:
             pass
 
     search_query = user_prompt[:400]
