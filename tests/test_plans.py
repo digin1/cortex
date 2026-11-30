@@ -1320,18 +1320,28 @@ class PlanScopeReaderTests(unittest.TestCase):
 
 class HookMatcherTests(unittest.TestCase):
     """A matcher made only of letters, digits and _ must equal the whole tool name, so "mcp__cortex" matched nothing
-    and the enrich hook never ran. Every cortex matcher the installer or the README writes must match the tools."""
+    and the enrich hook never ran. The enrich hook's matcher, wherever the installer or the README writes it, must
+    match every cortex tool; any other cortex matcher (the board's, on one tool) must match a real tool name."""
 
     def test_cortex_matchers_match_cortex_tools(self):
-        tools = ("mcp__cortex__plan_create", "mcp__cortex__memory_store", "mcp__cortex__settings_change")
+        tools = ("mcp__cortex__plan_create", "mcp__cortex__memory_store", "mcp__cortex__settings_change",
+                 "mcp__cortex__board_show")
+        pattern = r"""['"]matcher['"]\s*:\s*['"](mcp__cortex[^'"]*)['"]"""
         for name in ("install.sh", "README.md"):
             with open(os.path.join(ROOT, name)) as fh:
-                matchers = re.findall(r"""['"]matcher['"]\s*:\s*['"](mcp__cortex[^'"]*)['"]""", fh.read())
+                text = fh.read()
+            enrich = [m for line in text.splitlines() if "cortex_pretool_enrich.sh" in line
+                      for m in re.findall(pattern, line)]
+            # README writes the matcher on its own line, the command a few lines below: take the matcher of its block
+            enrich += [m for m in re.findall(pattern + r"[^\]]*?cortex_pretool_enrich\.sh", text, re.S)
+                       if m not in enrich]
             with self.subTest(file=name):
-                self.assertTrue(matchers, f"no cortex matcher found in {name}")
-                for m in matchers:
+                self.assertTrue(enrich, f"no enrich-hook matcher found in {name}")
+                for m in enrich:
                     for t in tools:
-                        self.assertTrue(re.fullmatch(m, t), f"{name}: matcher {m!r} does not match {t}")
+                        self.assertTrue(re.fullmatch(m, t), f"{name}: enrich matcher {m!r} does not match {t}")
+                for m in re.findall(pattern, text):
+                    self.assertTrue(any(re.fullmatch(m, t) for t in tools), f"{name}: matcher {m!r} matches no tool")
 
 
     def test_the_upgrade_moves_only_the_enrich_hook(self):

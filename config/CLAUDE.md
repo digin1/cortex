@@ -27,6 +27,7 @@ A persistent vector memory system (cortex) is available via MCP tools. It stores
 - Store new learnings proactively — distinguish between feedback (corrections), preferences (config choices), and user (identity).
 - Before storing, the tool auto-checks for near-duplicates. If warned, use `memory_update` instead.
 - When 3+ memories cover the same topic, use `memory_merge` to consolidate.
+- The cortex board records which session is changing which file. When it refuses an edit, stop and ask the user; call `board_go` only with their own words. Rules: `~/.claude/rules/cortex-board.md`.
 
 ### Slash Commands
 

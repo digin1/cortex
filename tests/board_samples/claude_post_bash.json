@@ -1,0 +1,14 @@
+{
+ "session_id": "11111111-aaaa-4bbb-8ccc-000000000001",
+ "cwd": "/work/shop-api",
+ "hook_event_name": "PostToolUse",
+ "tool_name": "Bash",
+ "tool_input": {
+  "command": "git add -A && git commit -m wip",
+  "description": "commit"
+ },
+ "tool_response": {
+  "stdout": "",
+  "stderr": ""
+ }
+}

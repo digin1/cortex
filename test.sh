@@ -429,6 +429,20 @@ for t in test_recall_scope test_compact_save; do
 done
 
 ###############################################################################
+# 11. The board: store, payloads, git, core, service, hook, tools, installer (temporary folders and sockets only)
+###############################################################################
+
+for f in "$VMEM_DIR"/tests/test_board_*.py; do
+    t=$(basename "$f" .py)
+    T_OUT=$(LD_LIBRARY_PATH="" /usr/bin/python3 -W ignore "$f" 2>&1)
+    if [ $? -eq 0 ]; then
+        pass "tests/$t.py — $(echo "$T_OUT" | grep -E '^Ran ')$(echo "$T_OUT" | grep -q 'skipped=' && echo ' (some SKIPPED)')"
+    else
+        fail "tests/$t.py" "$(echo "$T_OUT" | grep -E '^(FAIL|ERROR):' | head -5 | tr '\n' ';')"
+    fi
+done
+
+###############################################################################
 # Summary
 ###############################################################################
 

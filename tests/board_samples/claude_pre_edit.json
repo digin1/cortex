@@ -1,0 +1,13 @@
+{
+ "session_id": "11111111-aaaa-4bbb-8ccc-000000000001",
+ "transcript_path": "/work/t.jsonl",
+ "cwd": "/work/shop-api",
+ "permission_mode": "default",
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Edit",
+ "tool_input": {
+  "file_path": "src/billing/../billing/invoice.py",
+  "old_string": "a",
+  "new_string": "b"
+ }
+}

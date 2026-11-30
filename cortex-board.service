@@ -1,0 +1,20 @@
+[Unit]
+Description=Cortex board (which agent session is changing which file)
+Documentation=https://github.com/digin1/cortex
+# Give up after 5 failed starts in 5 minutes instead of restarting forever.
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+# NOTE: this is a systemd --user unit. It survives Claude Code restarts, but to
+# survive logout/reboot the user must enable lingering once (needs sudo):
+#   sudo loginctl enable-linger $USER
+
+[Service]
+Type=simple
+# Standard library only; an owner-only Unix socket in ~/.claude/cortex-board/ (no network port).
+ExecStart=/usr/bin/python3 %h/.claude/skills/cortex/board_service.py
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=default.target

@@ -38,6 +38,7 @@ Parse `$ARGUMENTS` to determine the command:
 - `/cortex update <id> <content>` → call `memory_update`
 - `/cortex stats` → call `memory_stats`
 - `/cortex plans` → call `plan_list` (open plans); `/cortex plans all` → `plan_list(status="all")`; `/cortex plans <id>` → `plan_get`
+- `/cortex board` → call `board_show` (the live sessions working in this repo, their notes and the files they changed); `/cortex board all` → `board_show(scope="all")`; `/cortex board trial` → `board_show(scope="trial")` (what the warn-mode trial recorded)
 - `/cortex agents` → run agent fleet dashboard (see below)
 - `/cortex agents discover` → auto-discover and create agents for the current project (see below)
 - `/cortex discover` → auto-discover project skills with web research (see below)
@@ -318,7 +319,7 @@ When the user runs `/cortex config`, read and manage `~/.claude/.cortex_config` 
 | `auto_skills` | bool | `true` | Auto-suggest skills on session stop |
 | `auto_agents` | bool | `true` | Auto-suggest agents on session stop |
 | `settings_program` | path | none | A program that manages settings models may show and change (see below) |
-| `hygiene_skip_paths` | list | `[]` | Absolute folders the daily path check never looks in (it reads only paths under /home, /tmp, /usr and /local: list a network mount there, or one a `..` could reach); if the list or the config cannot be read (a `CORTEX_CONFIG` that names nothing, a link to nothing or a FIFO included), the path check is skipped |
+| `hygiene_skip_paths` | list | `[]` | Absolute folders the daily path check never looks in (it reads only paths under /home, /tmp, /usr and /local: list a network mount there, or one a `..` could reach); if the list or the config cannot be read (a `CORTEX_CONFIG` that names nothing, a link to nothing or a FIFO included), the path check is skipped. The board reads this list too, and counts an entry containing `..` as malformed (it then runs no git anywhere) |
 | `settings_change_timeout_s` | int | `120` | How long a `settings_change` may take (1 to 3600 s): raise it for a program that tries a value, perhaps more than once, before saving it |
 
 **Usage:**

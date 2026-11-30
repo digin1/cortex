@@ -1,0 +1,10 @@
+{
+ "hookEventName": "post_tool_use",
+ "hook_event_name": "PostToolUse",
+ "sessionId": "g-2222",
+ "cwd": "/work/shop-api",
+ "toolName": "run_terminal_command",
+ "toolInput": {
+  "command": "make test"
+ }
+}

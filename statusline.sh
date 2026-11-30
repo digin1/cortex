@@ -28,11 +28,56 @@ SESSIONS_LOG="$HOME/.claude/.cortex_sessions.jsonl"
 CACHE_FILE="${CORTEX_STATUSLINE_CACHE:-$HOME/.claude/.cortex_statusline_cache}"
 CACHE_TTL=15  # seconds
 
+# ── The board line: this session's own, so it is never cached (the cache is shared by every session) ──
+# Other live sessions working in this repo, or "board offline" when the board is installed (its store exists) but
+# nothing answers within 0.1 s, its socket gone included. Not installed: no line, and no Python started.
+BOARD_LINE=""
+BOARD_DIR="${CORTEX_BOARD_DIR:-$HOME/.claude/cortex-board}"
+BOARD_SOCK="$BOARD_DIR/board.sock"
+if [ -S "$BOARD_SOCK" ] || [ -f "$BOARD_DIR/board.sqlite" ]; then
+    # The line waits for the board part at most 0.8 s: one that stalls (its config on a hung disk) leaves no board
+    # line instead of holding the whole status line up, and is left to finish on its own. One at a time: its Python
+    # inherits the lock on fd 8, so while a stalled one lives, renders show no board line instead of starting another
+    # (where flock is missing, as on macOS, there is no lock).
+    if ! command -v flock >/dev/null 2>&1 || { exec 8>>"$BOARD_DIR/statusline.lock" && flock -n 8; } 2>/dev/null; then
+    { IFS= read -r -t 0.8 BOARD_LINE <&9 || BOARD_LINE=""; } 9< <(CORTEX_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)" STATUS_INPUT="$INPUT" exec /usr/bin/python3 -W ignore -c "
+import sys
+sys.path[:] = [p for p in sys.path if p]          # no module from the session's folder (it may be on a hung disk)
+import json, os
+sys.path.insert(0, os.path.join(os.environ.get('CORTEX_DIR', ''), 'lib'))
+try:
+    import board_client, board_config
+    if board_config.enabled():
+        try:
+            d = json.loads(os.environ.get('STATUS_INPUT') or '{}')
+        except Exception:
+            d = {}
+        cwd = d.get('cwd') or (d.get('workspace') or {}).get('current_dir') or os.getcwd()
+        sid = d.get('session_id')
+        r = board_client.request({'v': 1, 'op': 'status', 'cwd': cwd, 'session': 'claude:' + sid if sid else None},
+                                 0.1)
+        if r is None:
+            print('board offline')
+        elif r.get('others_here'):
+            print(str(r['others_here']) + ' other live here')
+except Exception:
+    pass
+" 2>/dev/null)
+    fi
+    exec 8>&- 2>/dev/null
+fi
+print_board_line() {
+    if [ -n "$BOARD_LINE" ]; then
+        echo -e "\U0001f465 ${BOARD_LINE}"
+    fi
+}
+
 # Use cached output if fresh enough
 if [ -f "$CACHE_FILE" ]; then
     CACHE_AGE=$(( $(date +%s) - $(stat -c %Y "$CACHE_FILE" 2>/dev/null || echo 0) ))
     if [ "$CACHE_AGE" -lt "$CACHE_TTL" ]; then
         cat "$CACHE_FILE"
+        print_board_line
         exit 0
     fi
 fi
@@ -356,3 +401,4 @@ fi
 
 # Cache output and display
 echo -e "$OUTPUT" | tee "$CACHE_FILE"
+print_board_line

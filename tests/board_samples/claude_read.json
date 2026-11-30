@@ -1,0 +1,9 @@
+{
+ "session_id": "11111111-aaaa-4bbb-8ccc-000000000001",
+ "cwd": "/work/shop-api",
+ "hook_event_name": "PreToolUse",
+ "tool_name": "Read",
+ "tool_input": {
+  "file_path": "/work/shop-api/x.py"
+ }
+}

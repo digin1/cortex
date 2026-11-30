@@ -120,6 +120,20 @@ else
     echo "        nohup python3 $CLAUDE_DIR/skills/cortex/embed_service.py &"
 fi
 
+# The board service: which session is changing which file, on an owner-only socket (no network port). It starts
+# in its trial mode (board_mode "warn": overlaps are shown, nothing is refused).
+if command -v systemctl >/dev/null 2>&1; then
+    mkdir -p "$HOME/.config/systemd/user"
+    cp "$CLAUDE_DIR/skills/cortex/cortex-board.service" "$HOME/.config/systemd/user/cortex-board.service"
+    systemctl --user daemon-reload 2>/dev/null || true
+    systemctl --user enable --now cortex-board.service 2>/dev/null \
+        && echo "  cortex-board.service enabled and started." \
+        || echo "  NOTE: start the board manually: systemctl --user start cortex-board.service"
+else
+    echo "  NOTE: systemd not available — run the board manually:"
+    echo "        python3 $CLAUDE_DIR/skills/cortex/board_service.py"
+fi
+
 python3 -W ignore -c "
 import sys
 sys.path.insert(0, '$CLAUDE_DIR/skills/cortex')
@@ -225,6 +239,9 @@ allow.update([
     'mcp__cortex__plan_check',
     'mcp__cortex__plan_update',
     'mcp__cortex__plan_delete',
+    'mcp__cortex__board_show',
+    'mcp__cortex__board_note',
+    # board_go stays unlisted on purpose: in default mode its permission prompt is a second check of the user's go
 ])
 perms['allow'] = sorted(allow)
 
@@ -246,9 +263,30 @@ cortex_hooks = {
         # Plans get their own hook for the same reason: a plans bug must not cost the
         # user recall or reminders. Hooks on one event run in parallel.
         {'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/plans.sh 2>/dev/null', 'statusMessage': 'Checking plans...'}]},
+        # The board's own hook, for the same reason: a board bug must not cost recall, reminders or plans.
+        {'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh prompt 2>/dev/null', 'timeout': 5}]},
     ],
-    'PreToolUse': [{'matcher': 'mcp__cortex__.*', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/cortex_pretool_enrich.sh 2>/dev/null', 'statusMessage': 'Enriching cortex operation...'}]}],
-    'PostToolUse': [{'matcher': 'Agent', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/agent_track.sh 2>/dev/null', 'statusMessage': 'Tracking agent usage...'}]}],
+    # The enrich hook stays first: the upgrade step below finds it as PreToolUse[0]. The board's hooks follow (no
+    # status message: they run on every edit, shell command and tool call). Grok runs these same hooks.
+    'PreToolUse': [
+        {'matcher': 'mcp__cortex__.*', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/cortex_pretool_enrich.sh 2>/dev/null', 'statusMessage': 'Enriching cortex operation...'}]},
+        {'matcher': 'Edit|Write|MultiEdit|NotebookEdit|search_replace|write_file|hashline_edit|EditNotebook', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh pre_edit 2>/dev/null', 'timeout': 5}]},
+        {'matcher': 'Bash|run_terminal_command', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh pre_shell 2>/dev/null', 'timeout': 10}]},
+    ],
+    'PostToolUse': [
+        {'matcher': 'Agent', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/agent_track.sh 2>/dev/null', 'statusMessage': 'Tracking agent usage...'}]},
+        {'matcher': 'Edit|Write|MultiEdit|NotebookEdit|search_replace|write_file|hashline_edit|EditNotebook', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh post_edit 2>/dev/null', 'timeout': 5}]},
+        {'matcher': 'Bash|run_terminal_command', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh post_shell 2>/dev/null', 'timeout': 10}]},
+        {'matcher': 'mcp__cortex__board_show', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh note_code 2>/dev/null', 'timeout': 5}]},
+        {'matcher': '.*', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh activity 2>/dev/null', 'timeout': 5, 'async': True}]},
+    ],
+    # A Bash call that exits non-zero (or is interrupted) fires PostToolUseFailure, not PostToolUse: without this
+    # the board would never close that command's window or see what it changed.
+    'PostToolUseFailure': [
+        {'matcher': 'Bash|run_terminal_command', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh post_shell 2>/dev/null', 'timeout': 10}]},
+        # an edit that fails changed nothing: the board stops counting it as about to land
+        {'matcher': 'Edit|Write|MultiEdit|NotebookEdit|search_replace|write_file|hashline_edit|EditNotebook', 'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh post_edit 2>/dev/null', 'timeout': 5}]},
+    ],
     'PreCompact': [{'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/compact_save.sh 2>/dev/null', 'statusMessage': 'Extracting learnings + managing agent fleet...'}]}],
     'SubagentStart': [{'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/agent_context_inject.sh 2>/dev/null', 'statusMessage': 'Injecting cortex context into agent...'}]}],
     'SessionStart': [
@@ -257,7 +295,10 @@ cortex_hooks = {
         {'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/memory_hygiene.sh 2>/dev/null', 'statusMessage': 'Memory hygiene check...', 'async': True}]},
         {'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/skill_discover.sh 2>/dev/null', 'statusMessage': 'Discovering project skills...', 'async': True}]},
     ],
-    'SessionEnd': [{'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/session_end_cleanup.sh 2>/dev/null', 'statusMessage': 'Saving session summary...'}]}],
+    'SessionEnd': [
+        {'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/session_end_cleanup.sh 2>/dev/null', 'statusMessage': 'Saving session summary...'}]},
+        {'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/board_hook.sh session_end 2>/dev/null', 'timeout': 5}]},
+    ],
     'Stop': [
         {'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/learn.sh 2>/dev/null', 'statusMessage': 'Saving session learnings...'}]},
         {'hooks': [{'type': 'command', 'command': 'bash $CORTEX_DIR/fleet_eval_stop.sh 2>/dev/null', 'statusMessage': 'Evaluating agent fleet health...'}]},
@@ -334,12 +375,13 @@ if 'PreToolUse' in existing_hooks:
 
 for event, hook_list in cortex_hooks.items():
     if event == 'PreToolUse':
-        # Installed when no enrich hook is under the working matcher, whatever other matchers hold
+        # The enrich hook (first): installed when none is under the working matcher, whatever other matchers hold.
+        # The rest (the board's) go by their exact commands, like every other event's hooks.
         if not seen_enrich:
-            existing_hooks.setdefault(event, []).extend(hook_list)
-        continue
+            existing_hooks.setdefault(event, []).append(hook_list[0])
+        hook_list = hook_list[1:]
     if event not in existing_hooks:
-        existing_hooks[event] = hook_list
+        existing_hooks[event] = list(hook_list)
     else:
         # Check if cortex hooks already present (by checking command substring)
         existing_cmds = set()
@@ -382,6 +424,7 @@ mkdir -p "$CLAUDE_DIR/rules"
 cp "$CORTEX_DIR/config/cortex-memory.md" "$CLAUDE_DIR/rules/cortex-memory.md"
 cp "$CORTEX_DIR/config/skill-discovery.md" "$CLAUDE_DIR/rules/skill-discovery.md"
 cp "$CORTEX_DIR/config/cortex-plans.md" "$CLAUDE_DIR/rules/cortex-plans.md"
+cp "$CORTEX_DIR/config/cortex-board.md" "$CLAUDE_DIR/rules/cortex-board.md"
 echo "  Installed rules to ~/.claude/rules/."
 
 # Global agents

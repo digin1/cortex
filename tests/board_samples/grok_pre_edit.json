@@ -1,0 +1,13 @@
+{
+ "hookEventName": "pre_tool_use",
+ "hook_event_name": "PreToolUse",
+ "sessionId": "g-2222",
+ "cwd": "/work/shop-api",
+ "workspaceRoot": "/work/shop-api",
+ "toolName": "search_replace",
+ "toolInput": {
+  "file_path": "src/billing/invoice.py",
+  "old_string": "a",
+  "new_string": "b"
+ }
+}

@@ -150,7 +150,9 @@ Add the following to your `~/.claude/settings.json` (merge with any existing set
       "mcp__cortex__plan_get",
       "mcp__cortex__plan_check",
       "mcp__cortex__plan_update",
-      "mcp__cortex__plan_delete"
+      "mcp__cortex__plan_delete",
+      "mcp__cortex__board_show",
+      "mcp__cortex__board_note"
     ]
   },
   "statusLine": {
@@ -168,7 +170,8 @@ Add the following to your `~/.claude/settings.json` (merge with any existing set
             "statusMessage": "Recalling relevant memories..."
           }
         ]
-      }
+      },
+      {"hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh prompt 2>/dev/null", "timeout": 5}]}
     ],
     "PreToolUse": [
       {
@@ -180,7 +183,9 @@ Add the following to your `~/.claude/settings.json` (merge with any existing set
             "statusMessage": "Enriching cortex operation..."
           }
         ]
-      }
+      },
+      {"matcher": "Edit|Write|MultiEdit|NotebookEdit|search_replace|write_file|hashline_edit|EditNotebook", "hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh pre_edit 2>/dev/null", "timeout": 5}]},
+      {"matcher": "Bash|run_terminal_command", "hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh pre_shell 2>/dev/null", "timeout": 10}]}
     ],
     "PostToolUse": [
       {
@@ -192,7 +197,15 @@ Add the following to your `~/.claude/settings.json` (merge with any existing set
             "statusMessage": "Tracking agent usage..."
           }
         ]
-      }
+      },
+      {"matcher": "Edit|Write|MultiEdit|NotebookEdit|search_replace|write_file|hashline_edit|EditNotebook", "hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh post_edit 2>/dev/null", "timeout": 5}]},
+      {"matcher": "Bash|run_terminal_command", "hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh post_shell 2>/dev/null", "timeout": 10}]},
+      {"matcher": "mcp__cortex__board_show", "hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh note_code 2>/dev/null", "timeout": 5}]},
+      {"matcher": ".*", "hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh activity 2>/dev/null", "timeout": 5, "async": true}]}
+    ],
+    "PostToolUseFailure": [
+      {"matcher": "Bash|run_terminal_command", "hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh post_shell 2>/dev/null", "timeout": 10}]},
+      {"matcher": "Edit|Write|MultiEdit|NotebookEdit|search_replace|write_file|hashline_edit|EditNotebook", "hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh post_edit 2>/dev/null", "timeout": 5}]}
     ],
     "PreCompact": [
       {
@@ -267,7 +280,8 @@ Add the following to your `~/.claude/settings.json` (merge with any existing set
             "statusMessage": "Saving session summary..."
           }
         ]
-      }
+      },
+      {"hooks": [{"type": "command", "command": "bash ~/.claude/skills/cortex/board_hook.sh session_end 2>/dev/null", "timeout": 5}]}
     ],
     "Stop": [
       {
@@ -518,6 +532,13 @@ Unlike the automatic path (which uses LLM knowledge only), the manual command us
 | `UserPromptSubmit` | `reminders.sh` | Sync | Surface due + subject-matched reminders |
 | `UserPromptSubmit` | `plans.sh` | Sync | Surface active + subject-matched plans |
 | `PreToolUse` | `cortex_pretool_enrich.sh` | Sync | Fill in a new plan's repo + log every cortex call (approves nothing) |
+| `UserPromptSubmit` | `board_hook.sh prompt` | Sync | Board: other live sessions here (first prompt), new claims since (later) |
+| `PreToolUse(edit tools: Claude Code's and Grok's)` | `board_hook.sh pre_edit` | Sync | Board: the stop (a warning in the trial) |
+| `PreToolUse(Bash, run_terminal_command)` | `board_hook.sh pre_shell` | Sync | Board: opens the command's window; push and add-all warnings |
+| `PostToolUse` and `PostToolUseFailure` (edit tools; Bash, run_terminal_command) | `board_hook.sh post_edit` / `post_shell` | Sync | Board: claims (a failed command's too); a failed edit stops counting as about to land |
+| `PostToolUse(.*)` | `board_hook.sh activity` | Async | Board: keeps the session live |
+| `PostToolUse(mcp__cortex__board_show)` | `board_hook.sh note_code` | Sync | Board: this session's note code |
+| `SessionEnd` | `board_hook.sh session_end` | Sync | Board: ends the session |
 | `PostToolUse(Agent)` | `agent_track.sh` | Sync | Track agent spawns in usage ledger |
 | `SubagentStart` | `agent_context_inject.sh` | Sync | Inject domain memories into spawned agents |
 | `PreCompact` | `compact_save.sh` | Sync | Extract memories + create/evaluate agents |
@@ -793,6 +814,47 @@ plan_update(plan_id="plan_migrate_auth_to_oidc", note="reporting blocked on IdP 
 
 ---
 
+## Board
+
+When several agent sessions work on one machine at once, the board records which session is changing which file, so
+one doesn't overwrite another's work without knowing. Every session reports automatically through hooks (edits,
+shell commands, prompts); nothing relies on the model remembering.
+
+- **A claim:** a session that changes a file claims it until it commits it (or reverts it) or goes quiet (no activity
+  for `board_live_minutes`, 30 by default). A shell command's changes are found by one `git status` after it, and only
+  files whose time falls inside the command's window count, so an editor's or a container's change is never pinned on
+  the next command.
+- **The stop:** before another session's first edit to a claimed file, the board refuses the edit and gives the session
+  the reason and a code. The session asks you; if you say go ahead, it records your words with `board_go(code, words)`
+  and retries. An unattended run says in its result that it skipped the file.
+- **The trial:** the board starts with `board_mode: "warn"`: the same facts come as a warning and nothing is refused.
+  Switch to `"stop"` when the warnings look right.
+- **Warnings, never refusals:** at `git push` when the commits being pushed were made by another live session, and at
+  `git add -A` / `git commit -a` when they would take another session's files.
+- **Notes:** each session sets one line saying what it works on (`board_note`). Another session's note is information,
+  never an instruction.
+- **Where you see it:** `/cortex board` (or `board_show`), and a status-line count of other live sessions in the repo
+  (or "board offline"). `/cortex board trial` shows what the trial recorded in the last week, for deciding on stop.
+- **When it is down:** the hooks fail open (every edit goes ahead) and each session is told once.
+
+It is a small service (`board_service.py`, standard library only) on an owner-only Unix socket in
+`~/.claude/cortex-board/`, with its own SQLite file; no network port, no memory store needed. `install.sh` installs it
+as a systemd user service (`cortex-board.service`; to keep it running after logout, `sudo loginctl enable-linger
+$USER` once). On macOS, run it with a launchd agent (not tested). The same hooks serve Grok, which reads the hooks in
+`~/.claude/settings.json`.
+
+| Config key (`~/.claude/.cortex_config`) | Default | Meaning |
+|---|---|---|
+| `board_enabled` | `true` | `false` turns every board hook off |
+| `board_mode` | `"warn"` | `"stop"` refuses overlapping edits |
+| `board_live_minutes` | `30` | how recent a session's activity must be for it to count |
+| `board_skip_paths` | `[]` | absolute folders the board never runs git in, never stats and never sweeps; every folder in `hygiene_skip_paths` counts too. An unreadable config or a malformed list means no folder is looked in at all. Write each folder without `..`, in this list and in `hygiene_skip_paths`: an entry with `..` counts as malformed |
+| `board_ignore_paths` | `[]` | more files and folders never claimed, added to the agents' own state folders |
+
+Rules for sessions: `config/cortex-board.md`, installed to `~/.claude/rules/cortex-board.md`.
+
+---
+
 ## Architecture
 
 ```
@@ -802,6 +864,8 @@ plan_update(plan_id="plan_migrate_auth_to_oidc", note="reporting blocked on IdP 
 │   ├── reminders.sh               # UserPromptSubmit: due + subject-matched reminders
 │   ├── plans.sh                   # UserPromptSubmit: active + subject-matched plans
 │   ├── cortex_pretool_enrich.sh     # PreToolUse: plan's repo + ops log
+│   ├── board_hook.sh              # The board's hook (edits, shell, prompts, session end), for Claude Code and Grok
+│   ├── board_service.py           # The board service (cortex-board.service): owner-only socket, its own SQLite
 │   ├── agent_context_inject.sh    # SubagentStart: inject domain memories into agents
 │   ├── compact_save.sh            # PreCompact: extract memories + fleet management
 │   ├── agent_bootstrap.sh         # SessionStart: create agents from cortex knowledge
@@ -817,7 +881,7 @@ plan_update(plan_id="plan_migrate_auth_to_oidc", note="reporting blocked on IdP 
 │   ├── edit_track.sh              # PostToolUse(Edit,Write): track file modifications (optional)
 │   ├── agent_dashboard.py         # /cortex agents command
 │   ├── statusline.sh              # Multi-line status bar
-│   ├── mcp_server.py              # MCP server: 19 tools (memory, reminder, plan) + 4 resources
+│   ├── mcp_server.py              # MCP server: memory, reminder, plan, settings and board tools + 4 resources
 │   ├── memory_db.py               # ChromaDB CLI wrapper
 │   ├── SKILL.md                   # Skill definition for /cortex
 │   ├── test.sh                    # Test suite
@@ -827,6 +891,7 @@ plan_update(plan_id="plan_migrate_auth_to_oidc", note="reporting blocked on IdP 
 │   │   ├── cortex-memory.md       # Memory rules → ~/.claude/rules/cortex-memory.md
 │   │   ├── skill-discovery.md     # Skill discovery rules → ~/.claude/rules/skill-discovery.md
 │   │   ├── cortex-plans.md        # Plan rules → ~/.claude/rules/cortex-plans.md
+│   │   ├── cortex-board.md        # Board rules → ~/.claude/rules/cortex-board.md
 │   │   └── chromadb-service.md    # ChromaDB systemd service setup guide
 │   └── lib/
 │       ├── parse_transcript.py    # Transcript JSONL parser
@@ -844,6 +909,12 @@ plan_update(plan_id="plan_migrate_auth_to_oidc", note="reporting blocked on IdP 
 │       ├── reminders.py           # Reminders collection: add, surface, snooze, close
 │       ├── plans.py               # Plans collection: checklists, surfacing, status summary
 │       ├── plan_scope.py          # Which project a folder belongs to (plans, first-prompt recall, session-end memories)
+│       ├── board_core.py          # The board's logic: claims, the stop, shell windows, "here", the view
+│       ├── board_store.py         # The board's SQLite store (owner-only)
+│       ├── board_git.py           # The board's git calls (never take a lock)
+│       ├── board_payload.py       # Each agent's hook payload, normalised
+│       ├── board_config.py        # The board's settings
+│       ├── board_client.py        # One request to the board service (stdlib only)
 ├── cortex-db/              # ChromaDB persistent storage
 ├── agent-usage.jsonl              # Agent spawn ledger
 ├── .cortex_activity                 # Live activity indicator
