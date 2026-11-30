@@ -4,13 +4,23 @@ in ~/.claude/.cortex_public_guard.json (CORTEX_PUBLIC_GUARD overrides the path),
 it guards; without the file only the generic checks run, and a file that cannot be read, or a CORTEX_PUBLIC_GUARD that
 names no file, is an error.
 
-Two things are checked, file names included: the files git would publish as they are now (tracked ones and new ones not
-ignored, this one included), and what a push would send: every line the commits not yet on a remote branch add, and
-those commits' messages. Run it before every push.
+Three things are checked, file names included:
+- the files git would publish as they are now (tracked ones and new ones not ignored, this one included), each read
+  as git would take it: a symlink as the text it points with (what it points to is never opened), a binary file
+  (a NUL in its first 8 KB) as the runs of 6 or more printable characters in it, as `strings` reads one (shorter runs
+  in an image's bytes spell short names by chance);
+- what is staged, which is what the next commit takes (a staged line cleaned only in the working tree is still there);
+- what a push of HEAD to the public remote would send (origin; CORTEX_PUBLIC_REMOTE names another): every file in
+  every commit on HEAD that the public remote's branches, as last fetched, do not have, whole (an empty or binary
+  file, a merge's result and a name git would quote are all included), and those commits' messages. Another remote's
+  branches never count as sent; with no branch of the public remote at all, the whole history is checked.
+Run it before every push, after a fetch. A git command that fails is an error, never a skip; only a folder that is not
+a git checkout of its own skips the checks that need one. Only a push of HEAD is covered: a tag or another branch
+pushed by name is not.
 
 Local file: {"forbidden": [["what it names", "pattern"], ...], "allowed": [["file", "exact text", "why"], ...]}
 (patterns ignore case and use (?<![a-z]) / (?![a-z]) rather than \\b, which counts _ and digits as part of a word; an
-allowed text exempts only itself in that file, never the rest of its line).
+allowed text exempts only a match that lies wholly inside it in that file, never the rest of its line).
 
 Run: cd ~/.claude/skills/cortex && LD_LIBRARY_PATH="" python3 -m pytest tests/test_public_text.py -q -p no:qt
 """
@@ -18,15 +28,17 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
 import tempfile
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL = os.environ.get("CORTEX_PUBLIC_GUARD") or os.path.expanduser("~/.claude/.cortex_public_guard.json")
+REMOTE = os.environ.get("CORTEX_PUBLIC_REMOTE") or "origin"
 
 GENERIC = [  # safe to publish: (what it names, pattern; case is ignored)
-    ("a real home folder", r"(?<![\w.\-/])/home/(?!YOUR_USERNAME\b)[a-z]"),   # where a path starts, not inside one
+    ("a real home folder", r"(?<![\w.\-/])/home/(?!YOUR_USERNAME(?![\w.\-]))\w"),   # where a path starts, not inside one
 ]
 
 
@@ -51,65 +63,141 @@ def local_rules():
     return [tuple(x) for x in data["forbidden"]], [tuple(x) for x in data.get("allowed", [])]
 
 
-def _git(*args):
-    r = subprocess.run(["git", "-C", ROOT] + list(args), capture_output=True)
+def _git_bytes(*args, stdin=None):
+    """git's output; a git command that fails is an error (the checks would otherwise pass on nothing read)."""
+    r = subprocess.run(["git", "-C", ROOT] + list(args), input=stdin, capture_output=True,
+                       env=dict(os.environ, GIT_NO_REPLACE_OBJECTS="1"))
     if r.returncode != 0:
-        raise unittest.SkipTest("not a git checkout: what git would publish cannot be listed")
-    return r.stdout.decode("utf-8", errors="replace")
+        raise AssertionError("git %s failed (exit %d): %s"
+                             % (args[0], r.returncode, r.stderr.decode("utf-8", errors="replace").strip()[:200]))
+    return r.stdout
+
+
+def _git(*args):
+    return _git_bytes(*args).decode("utf-8", errors="replace")
+
+
+def _checkout():
+    """Skip when ROOT is not a git checkout of its own (a copy unpacked from an archive publishes nothing from here)."""
+    r = subprocess.run(["git", "-C", ROOT, "rev-parse", "--show-toplevel"], capture_output=True, text=True)
+    if r.returncode != 0 or os.path.realpath(r.stdout.strip()) != os.path.realpath(ROOT):
+        raise unittest.SkipTest("not a git checkout of its own: nothing is published from here")
 
 
 def published_files():
-    return [f for f in _git("ls-files", "-co", "--exclude-standard", "-z").split("\0") if f]
+    _checkout()
+    return [os.fsdecode(f) for f in _git_bytes("ls-files", "-co", "--exclude-standard", "-z").split(b"\0") if f]
 
 
-def text_lines(rel):
-    try:
-        with open(os.path.join(ROOT, rel), "rb") as fh:
-            data = fh.read()
-    except OSError:                                  # tracked but deleted in the working tree
-        return []
-    if b"\0" in data[:8192]:                         # an image or other binary file
-        return []
+def _text(data):
+    """A file's lines; for a binary one, its printable runs (see the module's docstring)."""
+    if b"\0" in data[:8192]:
+        return [run.decode("ascii") for run in re.findall(rb"[\x20-\x7e\t]{6,}", data)]
     return data.decode("utf-8", errors="replace").splitlines()
 
 
-def unpushed_lines():
-    """{name: [line, ...]} of what a push would send: the lines each commit on HEAD that no remote branch has adds, by
-    file, and those commits' messages under "(commit message)"."""
-    if not _git("for-each-ref", "--count=1", "refs/remotes").strip():
-        raise unittest.SkipTest("no remote branch: what a push would send cannot be told from what is already out")
-    lines = {"(commit message)": _git("log", "--format=%B", "HEAD", "--not", "--remotes").splitlines()}
-    rel, in_hunk = None, False
-    for ln in _git("log", "-p", "--format=", "--no-color", "--no-ext-diff", "--no-renames",
-                   "HEAD", "--not", "--remotes").splitlines():
-        if ln.startswith("diff --git "):
-            rel, in_hunk = None, False
-        elif not in_hunk and ln.startswith("+++ "):
-            rel = ln[6:] if ln.startswith("+++ b/") else None      # "+++ /dev/null": a deleted file
-            if rel is not None:
-                lines.setdefault(rel, [])                          # a new file's name is checked even when empty
-        elif ln.startswith("@@"):
-            in_hunk = True
-        elif in_hunk and rel is not None and ln.startswith("+"):
-            lines[rel].append(ln[1:])
+def text_lines(rel):
+    """A file as git would publish it from the working tree: a symlink's own text, never what it points to."""
+    path = os.path.join(ROOT, rel)
+    try:
+        mode = os.lstat(path).st_mode
+    except FileNotFoundError:                        # deleted in the working tree: its staged copy is still checked
+        return []
+    if stat.S_ISLNK(mode):
+        return os.readlink(path).splitlines()
+    if not stat.S_ISREG(mode):                       # a submodule's folder: only its name is published
+        return []
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)   # a file that cannot be read fails the test
+    with os.fdopen(fd, "rb") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise AssertionError("%s changed while it was read" % rel)
+        return _text(fh.read())
+
+
+def _read_blobs(oids):
+    """{object id: bytes}, read in one git call."""
+    oids = sorted(oids)
+    if not oids:
+        return {}
+    out, i, data = _git_bytes("cat-file", "--batch", stdin="".join(o + "\n" for o in oids).encode()), 0, {}
+    for oid in oids:                                 # answered in the order asked: "<id> <type> <size>\n<bytes>\n"
+        nl = out.index(b"\n", i)
+        header = out[i:nl].split()
+        if len(header) != 3:
+            raise AssertionError("git cat-file could not read %s" % oid)
+        size = int(header[2])
+        data[oid] = out[nl + 1:nl + 1 + size]
+        i = nl + 1 + size + 1
+    return data
+
+
+def _lines_of(entries, lines):
+    """Add each (name, blob id or None for a submodule) to lines, the blob's text in full under its name."""
+    wanted = {}
+    for rel, oid in entries:
+        lines.setdefault(rel, [])
+        if oid:
+            wanted.setdefault(oid, set()).add(rel)
+    for oid, data in _read_blobs(wanted).items():
+        text = _text(data)
+        for rel in sorted(wanted[oid]):
+            lines[rel].extend(text)
     return lines
+
+
+def index_lines():
+    """{name: [line, ...]} of what is staged: what the next commit takes."""
+    _checkout()
+    entries = []
+    for entry in _git_bytes("ls-files", "--stage", "-z").split(b"\0"):
+        if entry:
+            head, raw = entry.split(b"\t", 1)
+            mode, oid, _stage = head.decode().split()
+            entries.append((os.fsdecode(raw), None if mode == "160000" else oid))
+    return _lines_of(entries, {})
+
+
+def unpushed_commits():
+    """The commits a push of HEAD to REMOTE would send: HEAD's history less what REMOTE's branches have (as last
+    fetched); all of it when REMOTE has no branch. Another remote's branches never count as sent."""
+    _checkout()
+    if subprocess.run(["git", "-C", ROOT, "rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode:
+        return []                                    # no commit yet: nothing to push
+    have = _git("for-each-ref", "--format=%(objectname)", "refs/remotes/%s/" % REMOTE).split()
+    return _git("rev-list", "HEAD", *(["--not"] + have if have else [])).split()
+
+
+def unpushed_lines():
+    """{name: [line, ...]} of what a push would send: every file in each unpushed commit's tree, whole, and the
+    commits' messages under "(commit message)"."""
+    commits = unpushed_commits()
+    lines = {"(commit message)": []}
+    entries = set()
+    for c in commits:
+        lines["(commit message)"].extend(_git("show", "-s", "--format=%B", c).splitlines())
+        for entry in _git_bytes("ls-tree", "-r", "-z", c).split(b"\0"):
+            if entry:
+                head, raw = entry.split(b"\t", 1)
+                _mode, kind, oid = head.decode().split()
+                entries.add((os.fsdecode(raw), oid if kind == "blob" else None))
+    return _lines_of(sorted(entries, key=lambda e: (e[0], e[1] or "")), lines)
 
 
 def findings(forbidden, allowed, files=None):
     """Each file name and line naming something forbidden outside the allowed texts. files: {name: [line, ...]}; by
-    default every file git would publish, as it is in the working tree."""
+    default every file git would publish, as it is in the working tree. A match is exempt only when it lies wholly
+    inside an allowed text in that file."""
     found = []
     for rel in (published_files() if files is None else files):
         for what, pattern in forbidden:
             if re.search(pattern, rel, re.I):
                 found.append("%s: %s: (in the file's name)" % (rel, what))
-        exempt = [text for f, text, _why in allowed if f == rel]
+        exempt = [text for f, text, _why in allowed if f == rel and text]
         for n, line in enumerate(text_lines(rel) if files is None else files[rel], 1):
-            rest = line
-            for text in exempt:                      # only the allowed text is exempt, never the rest of its line
-                rest = rest.replace(text, " ")
+            spans = [m.span(1) for text in exempt for m in re.finditer("(?=(%s))" % re.escape(text), line)]
             for what, pattern in forbidden:
-                if re.search(pattern, rest, re.I):
+                if any(not any(s <= m.start() and m.end() <= e for s, e in spans)
+                       for m in re.finditer(pattern, line, re.I)):
                     found.append("%s:%d: %s: %s" % (rel, n, what, line.strip()[:120]))
     return found
 
@@ -122,12 +210,12 @@ class PublicText(unittest.TestCase):
         return rules
 
     def test_no_file_names_a_real_home_folder(self):
-        found = findings(GENERIC + own_home(), [])
+        found = findings(GENERIC + own_home(), []) + findings(GENERIC + own_home(), [], index_lines())
         self.assertEqual(found, [], "\n" + "\n".join(found))
 
     def test_no_file_names_what_the_local_list_forbids(self):
         forbidden, allowed = self.rules()
-        found = findings(forbidden, allowed)
+        found = findings(forbidden, allowed) + findings(forbidden, allowed, index_lines())
         self.assertEqual(found, [], "\n" + "\n".join(found))
 
     def test_no_commit_a_push_would_send_adds_a_real_home_folder(self):
@@ -159,38 +247,138 @@ class PublicText(unittest.TestCase):
                          {"README.md": ["**Client X** (`~/.x/config.toml`) on xyzzy-host"]})
         self.assertEqual([f.split(": ")[1] for f in found], ["a made-up host"])
 
+    def test_an_allowed_text_does_not_hide_a_longer_match_it_is_part_of(self):
+        rules = [("a made-up site", r"team(?:/site)?")]
+        self.assertEqual(len(findings(rules, [("README.md", "team", "a word")], {"README.md": ["the team/site page"]})), 1)
+        self.assertEqual(findings(rules, [("README.md", "team", "a word")], {"README.md": ["the team page"]}), [])
+        self.assertEqual(len(findings(rules, [("README.md", "a team", "a word")],
+                                      {"README.md": ["a team, then team/site"]})), 1)
+
+    def test_a_home_folder_whose_name_starts_with_a_digit_or_underscore_is_found(self):
+        home = "/home/"                                  # put together, so this file names no home folder itself
+        for line, hits in ((home + "123example/work", 1), (home + "_example/work", 1), (home + "YOUR_USERNAME/work", 0),
+                           (home + "YOUR_USERNAMEx/work", 1)):
+            with self.subTest(line=line):
+                self.assertEqual(len(findings(GENERIC, [], {"README.md": [line]})), hits)
+
     def test_a_forbidden_name_in_a_file_name_is_found(self):
         found = findings([("a made-up host", r"xyzzy-host")], [], {"docs/xyzzy-host-notes.md": ["clean text"]})
         self.assertEqual(found, ["docs/xyzzy-host-notes.md: a made-up host: (in the file's name)"])
 
-    def test_a_name_added_and_removed_again_before_the_push_is_still_found(self):
-        global ROOT
-        d = tempfile.mkdtemp(prefix="cortex-guard-")
-        self.addCleanup(shutil.rmtree, d, True)
-
-        def git(*args):
-            subprocess.run(["git", "-C", d, "-c", "user.email=t@example.org", "-c", "user.name=t",
-                            "-c", "commit.gpgsign=false"] + list(args), check=True, capture_output=True)
-
-        def commit(text, message):
-            with open(os.path.join(d, "README.md"), "w") as fh:
-                fh.write(text + "\n")
-            git("add", "README.md")
-            git("commit", "-q", "-m", message)
-
-        git("init", "-q")
-        commit("base", "base")
-        git("update-ref", "refs/remotes/origin/main", "HEAD")       # what the remote already has
-        commit("runs on xyzzy-host", "add the host")
-        commit("runs on a host", "drop it again (xyzzy-host)")
-        saved, ROOT = ROOT, d
+    def test_a_git_command_that_fails_is_an_error_not_a_skip(self):
         try:
-            tree = findings([("a made-up host", r"xyzzy-host")], [])
-            pushed = findings([("a made-up host", r"xyzzy-host")], [], unpushed_lines())
-        finally:
-            ROOT = saved
-        self.assertEqual(tree, [])
-        self.assertEqual(sorted(f.split(":")[0] for f in pushed), ["(commit message)", "README.md"])
+            _git("not-a-git-command-xyzzy")
+        except AssertionError:
+            pass
+        except unittest.SkipTest:
+            self.fail("a git command that failed was taken as a reason to skip")
+        else:
+            self.fail("a git command that failed was taken as an answer")
+
+
+class ScratchRepo(unittest.TestCase):
+    """The checks run on a throwaway repository with made-up names, never on this one's history."""
+    HOST = [("a made-up host", r"xyzzy-host")]
+
+    def setUp(self):
+        global ROOT
+        self.d = tempfile.mkdtemp(prefix="cortex-guard-")
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.saved_root, ROOT = ROOT, self.d
+        self.git("init", "-q")
+
+    def tearDown(self):
+        global ROOT
+        ROOT = self.saved_root
+
+    def git(self, *args):
+        subprocess.run(["git", "-C", self.d, "-c", "user.email=t@example.org", "-c", "user.name=t",
+                        "-c", "commit.gpgsign=false"] + list(args), check=True, capture_output=True)
+
+    def write(self, rel, data):
+        path = os.path.join(self.d, rel)
+        with open(path, "wb" if isinstance(data, bytes) else "w") as fh:
+            fh.write(data)
+
+    def commit(self, message, **files):
+        """Write each name=text (None removes it), stage everything and commit."""
+        for rel, data in files.items():
+            rel = rel.replace("__", ".")
+            if data is None:
+                os.unlink(os.path.join(self.d, rel))
+            else:
+                self.write(rel, data)
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", message)
+
+    def pushed(self, remote="origin"):
+        self.git("update-ref", "refs/remotes/%s/main" % remote, "HEAD")        # what that remote already has
+
+    def names(self, found):
+        return sorted({f.split(":")[0] for f in found})
+
+    def test_a_name_added_and_removed_again_before_the_push_is_still_found(self):
+        self.commit("base", README__md="base\n")
+        self.pushed()
+        self.commit("add the host", README__md="runs on xyzzy-host\n")
+        self.commit("drop it again (xyzzy-host)", README__md="runs on a host\n")
+        self.assertEqual(findings(self.HOST, []), [])
+        self.assertEqual(self.names(findings(self.HOST, [], unpushed_lines())), ["(commit message)", "README.md"])
+
+    def test_empty_binary_and_oddly_named_files_in_an_unpushed_commit_are_read(self):
+        self.commit("base", README__md="base\n")
+        self.pushed()
+        self.commit("add them", **{"xyzzy-host-notes__md": "", "data__bin": b"\0\0 on xyzzy-host \0",
+                                   "tab\tname__md": "on xyzzy-host\n"})
+        self.commit("drop them", **{"xyzzy-host-notes__md": None, "data__bin": None, "tab\tname__md": None})
+        self.assertEqual(self.names(findings(self.HOST, [], unpushed_lines())),
+                         ["data.bin", "tab\tname.md", "xyzzy-host-notes.md"])
+
+    def test_a_line_only_a_merge_adds_is_found(self):
+        self.commit("base", README__md="base\n")
+        self.pushed()
+        self.git("checkout", "-q", "-b", "side")
+        self.commit("side", README__md="side\n")
+        self.git("checkout", "-q", "-")
+        self.commit("main", README__md="main\n")
+        subprocess.run(["git", "-C", self.d, "merge", "-q", "--no-commit", "side"], capture_output=True)   # conflicts:
+        # the merge's own result is written by hand
+        self.write("README.md", "merged on xyzzy-host\n")
+        self.git("add", "-A")
+        self.git("commit", "-q", "-m", "merge")
+        self.commit("clean", README__md="merged\n")
+        self.assertIn("README.md", self.names(findings(self.HOST, [], unpushed_lines())))
+
+    def test_another_remotes_branch_does_not_count_as_sent(self):
+        self.commit("base", README__md="base\n")
+        self.pushed("origin")
+        self.commit("add the host", README__md="runs on xyzzy-host\n")
+        self.pushed("private")                           # a private remote has it; the public one does not
+        self.commit("drop it", README__md="runs on a host\n")
+        self.assertIn("README.md", self.names(findings(self.HOST, [], unpushed_lines())))
+
+    def test_with_no_branch_of_the_public_remote_the_whole_history_is_checked(self):
+        self.commit("add the host", README__md="runs on xyzzy-host\n")
+        self.commit("drop it", README__md="runs on a host\n")
+        self.assertIn("README.md", self.names(findings(self.HOST, [], unpushed_lines())))
+
+    def test_what_is_staged_is_checked_as_well_as_the_working_tree(self):
+        self.commit("base", README__md="base\n")
+        self.write("README.md", "runs on xyzzy-host\n")
+        self.git("add", "README.md")
+        self.write("README.md", "runs on a host\n")       # cleaned in the working tree only
+        self.assertEqual(findings(self.HOST, []), [])
+        self.assertEqual(self.names(findings(self.HOST, [], index_lines())), ["README.md"])
+
+    def test_a_symlink_is_read_as_its_own_text_and_what_it_points_to_is_never_opened(self):
+        self.commit("base", README__md="base\n")
+        os.symlink("../xyzzy-host/notes.txt", os.path.join(self.d, "link"))   # points nowhere
+        outside = os.path.join(self.d, "..", os.path.basename(self.d) + "-outside.txt")
+        self.addCleanup(lambda: os.path.exists(outside) and os.unlink(outside))
+        with open(outside, "w") as fh:
+            fh.write("on xyzzy-host\n")
+        os.symlink(outside, os.path.join(self.d, "elsewhere"))               # points at a file outside the checkout
+        self.assertEqual(sorted(f.split(":")[0] for f in findings(self.HOST, [])), ["link"])
 
 
 if __name__ == "__main__":

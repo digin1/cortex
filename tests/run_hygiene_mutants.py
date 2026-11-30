@@ -8,6 +8,7 @@ Run: cd ~/.claude/skills/cortex && LD_LIBRARY_PATH="" python3 -I tests/run_hygie
 """
 import os
 import shutil
+import site
 import subprocess
 import sys
 import tempfile
@@ -15,11 +16,11 @@ import tempfile
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LIB = "lib/memory_hygiene.py"
 TESTS = "tests/test_memory_hygiene.py"
+USER_BASE = os.environ.get("PYTHONUSERBASE") or site.getuserbase()     # read before the tests' HOME replaces it
 
 MUTANTS = [  # (name, old, new): old must be found exactly once
     ("a '..' reaches a skipped folder",
      "            path = os.path.normpath(path)        # so a '..' cannot lead into a skipped folder\n", ""),
-    ("the skip list not applied", "            if _in_folder(path, folders):\n                continue\n", ""),
     ("the user's skip folders not read",
      '    return BUILTIN_SKIP + tuple("/" + os.path.normpath(v).lstrip("/") for v in value), None',
      "    return BUILTIN_SKIP, None"),
@@ -29,26 +30,49 @@ MUTANTS = [  # (name, old, new): old must be found exactly once
     ("the skipped folder itself looked at", "    return any(path == f or path.startswith(", "    return any(path.startswith("),
     ("the container folders not skipped", 'BUILTIN_SKIP = ("/app", "/dev")', "BUILTIN_SKIP = ()"),
     ("an unreadable config taken as empty",
-     '        return None, "the cortex config %s could not be read" % path', "        data = {}"),
+     '    if data is None:\n        return None, "the cortex config %s could not be read" % path\n',
+     '    if data is None:\n        data = {}\n'),
     ("a list of the wrong shape accepted",
      '    if not isinstance(value, list) or not all(isinstance(v, str) and v.startswith("/") and v == v.strip()\n'
-     "                                              for v in value):",
+     '                                              and "\\0" not in v for v in value):',
      "    if not isinstance(value, list):"),
+    ("a config named on purpose that is not there taken as none",
+     '        if os.environ.get("CORTEX_CONFIG") or os.path.lexists(path):\n            return None\n',
+     "        if False:\n            return None\n"),
+    ("a link to nothing where the config goes taken as none",
+     '        if os.environ.get("CORTEX_CONFIG") or os.path.lexists(path):',
+     '        if os.environ.get("CORTEX_CONFIG"):'),
+    ("a FIFO where the config goes waited on", "        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)",
+     "        fd = os.open(path, os.O_RDONLY)"),
+    ("a symlink followed into a skipped folder", "            if _probe(path, folders) is False:",
+     "            if not os.path.exists(path):"),
+    ("a link's target not checked against the folders",
+     "        here = os.path.join(done, part)\n        if _in_folder(here, folders):\n            return None\n",
+     "        here = os.path.join(done, part)\n"),
+    ("a relative link resolved from the top", '        if target.startswith("/"):\n            done = "/"\n',
+     '        done = "/"\n'),
+    ("case not folded", '    return unicodedata.normalize("NFC", path).casefold()',
+     '    return unicodedata.normalize("NFC", path)'),
+    ("accents not folded", '    return unicodedata.normalize("NFC", path).casefold()', "    return path.casefold()"),
     ("the check runs when the list cannot be read",
      '        print(f"[hygiene] path check skipped: {why}")\n        return 0\n',
      '        print(f"[hygiene] path check skipped: {why}")\n        folders = BUILTIN_SKIP\n'),
-    ("a folder inside a longer path read as a path", "PATH_REGEX = re.compile(r'(?<![\\w.\\-/~}])(/(?:home|",
-     "PATH_REGEX = re.compile(r'(/(?:home|"),
+    ("a folder inside a longer path read as a path", r"""(?<![^\s`"'(\[<{,;:=|*])(/(?:home|""", "(/(?:home|"),
+    ("a path taken where a word goes on", r"""[/\w.+\-]+)(?![^\s`"')\]>},;:|*!?])""", r"""[/\w.+\-]+)"""),
     ("the config's path override ignored",
      '    return os.environ.get("CORTEX_CONFIG") or os.path.expanduser("~/.claude/.cortex_config")',
      '    return os.path.expanduser("~/.claude/.cortex_config")'),
 ]
 # (no planted bug for a skip folder of "/" or for a folder whose name merely starts like a skipped one: both would only
-# skip more, never look anywhere new)
+# skip more, never look anywhere new; and none for phase_path_validation's own early skip, which _probe repeats on every
+# part of the path, so removing it changes nothing a test can see)
 
 
 def run_tests(copy, d):
-    env = dict(os.environ, LD_LIBRARY_PATH="", TMPDIR=d, PYTHONDONTWRITEBYTECODE="1")
+    home = os.path.join(d, "home")                   # never the real home: its config would decide what is skipped
+    os.makedirs(os.path.join(home, ".claude"), exist_ok=True)
+    env = dict(os.environ, HOME=home, LD_LIBRARY_PATH="", TMPDIR=d, PYTHONDONTWRITEBYTECODE="1",
+               PYTHONUSERBASE=USER_BASE)         # the packages installed for the user (pytest) are still found
     try:
         r = subprocess.run([sys.executable, "-m", "pytest", os.path.join(copy, TESTS), "-q", "-x", "-p", "no:qt",
                             "-p", "no:cacheprovider"], env=env, cwd=copy, capture_output=True, text=True, timeout=300)

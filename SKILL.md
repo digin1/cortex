@@ -318,7 +318,7 @@ When the user runs `/cortex config`, read and manage `~/.claude/.cortex_config` 
 | `auto_skills` | bool | `true` | Auto-suggest skills on session stop |
 | `auto_agents` | bool | `true` | Auto-suggest agents on session stop |
 | `settings_program` | path | none | A program that manages settings models may show and change (see below) |
-| `hygiene_skip_paths` | list | `[]` | Absolute folders the daily path check never looks in (it reads only paths under /home, /tmp, /usr and /local: list a network mount there, or one a `..` could reach); if the list or the config cannot be read, the path check is skipped |
+| `hygiene_skip_paths` | list | `[]` | Absolute folders the daily path check never looks in (it reads only paths under /home, /tmp, /usr and /local: list a network mount there, or one a `..` could reach); if the list or the config cannot be read (a `CORTEX_CONFIG` that names nothing, a link to nothing or a FIFO included), the path check is skipped |
 | `settings_change_timeout_s` | int | `120` | How long a `settings_change` may take (1 to 3600 s): raise it for a program that tries a value, perhaps more than once, before saving it |
 
 **Usage:**
@@ -330,16 +330,26 @@ When the user runs `/cortex config`, read and manage `~/.claude/.cortex_config` 
 ```bash
 # Read
 cat ~/.claude/.cortex_config 2>/dev/null || echo '{}'
-# Write (use python for safe JSON merge)
-python3 -c "
-import json, sys
-f='$HOME/.claude/.cortex_config'
-try: cfg=json.load(open(f))
-except FileNotFoundError: cfg={}
+# Write: KEY and VALUE go in as arguments, never into the code; VALUE is JSON in single quotes, e.g. false, or
+# '["/home/YOUR_USERNAME/nas"]' for hygiene_skip_paths (a ' inside it is written '\'')
+python3 - KEY 'VALUE' <<'PY'
+import json, os, sys, tempfile
+f = os.environ.get("CORTEX_CONFIG") or os.path.expanduser("~/.claude/.cortex_config")
+try:
+    with open(f) as fh:
+        cfg = json.load(fh)
+except FileNotFoundError:
+    cfg = {}
 # any other error: stop and tell the user the config cannot be read; never write over it
-cfg['KEY']=VALUE   # VALUE as a Python value, e.g. False, or ['/home/YOUR_USERNAME/nas'] for hygiene_skip_paths
-json.dump(cfg, open(f,'w'), indent=2)
-"
+if not isinstance(cfg, dict):
+    sys.exit("the cortex config is not a JSON object: not changed")
+cfg[sys.argv[1]] = json.loads(sys.argv[2])
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(f), prefix=".cortex_config.")
+with os.fdopen(fd, "w") as out:
+    json.dump(cfg, out, indent=2)
+    out.write("\n")
+os.replace(tmp, f)    # whole or not at all: the daily check never reads half a file
+PY
 ```
 
 ## Settings through a program (`settings_show`, `settings_change`)

@@ -1,7 +1,9 @@
 """The hygiene's path check (phase_path_validation in lib/memory_hygiene.py): a path a memory names that no longer exists
 is flagged; container folders, and every folder listed as hygiene_skip_paths in the cortex config (CORTEX_CONFIG
-overrides its path), are never looked at, the folder itself included, also when a path reaches one through '..'; a
-config or list that cannot be read stops the check rather than look anywhere, and says why in the summary. Every path
+overrides its path), are never looked at, the folder itself included, also when a path reaches one through '..', a
+symlink or another spelling of its case; a config or list that cannot be read (a CORTEX_CONFIG that names nothing, a
+link to nothing, a FIFO) stops the check rather than look anywhere, and says why in the summary. "Looked at" is where
+the filesystem goes: every os.stat and os.lstat the check makes is recorded and resolved afterwards. Every path
 that may be looked at is in a throwaway folder under /tmp; the others are made-up names the check must never look at. No
 real mount is named or touched.
 
@@ -13,6 +15,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import unittest
 from contextlib import redirect_stdout
 from unittest import mock
@@ -31,6 +34,45 @@ class FakeCollection:
         self.updates.append((ids[0], metadatas[0]))
 
 
+class DocumentedWriter(unittest.TestCase):
+    """The config writer SKILL.md gives Claude stores a value exactly as given: a folder name that bash or Python would
+    read as code (a $, a backtick, a quote) is kept as it is, and a config that is not a JSON object is left alone."""
+
+    def writer(self):
+        text = open(os.path.join(ROOT, "SKILL.md")).read()
+        start = text.index("python3 - KEY 'VALUE' <<'PY'\n")
+        return text[start:text.index("\nPY\n", start) + 4]
+
+    def run_writer(self, config, key, value):
+        import shlex
+        import subprocess
+        script = self.writer().replace("KEY 'VALUE'", "%s %s" % (shlex.quote(key), shlex.quote(value)), 1)
+        return subprocess.run(["bash", "-c", script], env=dict(os.environ, CORTEX_CONFIG=config),
+                              capture_output=True, text=True, timeout=60)
+
+    def test_a_list_is_stored_as_given_and_the_rest_is_kept(self):
+        d = tempfile.mkdtemp(prefix="cortex-writer-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
+        config = os.path.join(d, "cortex_config.json")
+        with open(config, "w") as fh:
+            json.dump({"auto_skills": False}, fh)
+        folders = ["/made-up/$HOME/x", "/made-up/`date`", "/made-up/it's", '/made-up/"q" r']
+        r = self.run_writer(config, "hygiene_skip_paths", json.dumps(folders))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        with open(config) as fh:
+            self.assertEqual(json.load(fh), {"auto_skills": False, "hygiene_skip_paths": folders})
+
+    def test_a_config_that_is_not_an_object_is_left_alone(self):
+        d = tempfile.mkdtemp(prefix="cortex-writer-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
+        config = os.path.join(d, "cortex_config.json")
+        with open(config, "w") as fh:
+            fh.write("[1, 2]")
+        self.assertNotEqual(self.run_writer(config, "auto_skills", "false").returncode, 0)
+        with open(config) as fh:
+            self.assertEqual(fh.read(), "[1, 2]")
+
+
 class PathCheck(unittest.TestCase):
     def setUp(self):
         # under /tmp itself, not $TMPDIR (/var/folders/... on macOS): the check reads only a few top-level folders
@@ -38,38 +80,60 @@ class PathCheck(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.mount = os.path.join(self.tmp, "mount")          # stands in for a folder that must not be looked in
         self.config = os.path.join(self.tmp, "cortex_config.json")
-        self.saved = os.environ.get("CORTEX_CONFIG")
-        os.environ["CORTEX_CONFIG"] = self.config
+        self.home = os.path.join(self.tmp, "home")              # never the real home: its config is not read
+        os.makedirs(os.path.join(self.home, ".claude"))
+        self.saved = {k: os.environ.get(k) for k in ("CORTEX_CONFIG", "HOME")}
+        os.environ.update(CORTEX_CONFIG=self.config, HOME=self.home)
 
     def tearDown(self):
-        if self.saved is None:
-            os.environ.pop("CORTEX_CONFIG", None)
-        else:
-            os.environ["CORTEX_CONFIG"] = self.saved
+        for k, v in self.saved.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
 
     def write_config(self, data):
         with open(self.config, "w") as fh:
             fh.write(data if isinstance(data, str) else json.dumps(data))
 
     def check(self, *contents, summary=None):
-        """Run the check on one memory per text: (memories flagged, {id: stale paths}, every path looked at, output)."""
+        """Run the check on one memory per text: (memories flagged, {id: stale paths}, every path looked at, output).
+        Each path looked at is kept with whether the look followed its last part (os.stat, os.path.exists) or not
+        (os.lstat); in_mount resolves them afterwards, outside the check."""
         memories = [{"id": "m%d" % i, "content": c, "metadata": {"type": "project", "tags": "x"}}
                     for i, c in enumerate(contents)]
-        col, looked, real = FakeCollection(), [], os.path.exists
+        col, self.looks = FakeCollection(), []
+        real_stat, real_lstat = os.stat, os.lstat
 
-        def exists(path):
-            looked.append(path)
-            return real(path)
+        def spy_stat(path, *a, **kw):
+            self.looks.append((True, os.fspath(path)))
+            return real_stat(path, *a, **kw)
+
+        def spy_lstat(path, *a, **kw):
+            self.looks.append((False, os.fspath(path)))
+            return real_lstat(path, *a, **kw)
 
         out = io.StringIO()
-        with mock.patch.object(M.os.path, "exists", side_effect=exists), redirect_stdout(out):
+        with mock.patch.object(M.os, "stat", side_effect=spy_stat), \
+                mock.patch.object(M.os, "lstat", side_effect=spy_lstat), redirect_stdout(out):
             flagged = M.phase_path_validation(col, memories, summary)
+        self.cfg = M._config_path()                             # the config's own look is not a path's
+        looked = [p for _follow, p in self.looks if p != self.cfg]
         return flagged, {i: m.get("stale_paths") for i, m in col.updates}, looked, out.getvalue()
 
-    def in_mount(self, looked):
-        return [p for p in looked if os.path.normpath(p) == self.mount or os.path.normpath(p).startswith(self.mount + "/")]
+    def in_mount(self, _looked=None):
+        """Every look that reached into the mount: where each went, with links resolved (a look that does not follow
+        its last part reaches only that part's folder)."""
+        def where(follow, p):
+            p = os.path.abspath(p)
+            return os.path.realpath(p) if follow else os.path.join(os.path.realpath(os.path.dirname(p)),
+                                                                   os.path.basename(p))
+        mount = os.path.realpath(self.mount)
+        return [p for follow, p in self.looks if p != self.cfg
+                and (where(follow, p) == mount or where(follow, p).startswith(mount + "/"))]
 
     def test_a_path_that_is_gone_is_flagged_with_no_config(self):
+        os.environ.pop("CORTEX_CONFIG")                         # nothing named, and none in the (temporary) home
         gone = os.path.join(self.tmp, "gone", "notes.txt")
         flagged, stale, _looked, _out = self.check("the notes were in %s until May" % gone)
         self.assertEqual(flagged, 1)
@@ -107,6 +171,68 @@ class PathCheck(unittest.TestCase):
         flagged, stale, looked, _out = self.check("the table is %s" % sideways)
         self.assertEqual(self.in_mount(looked), [])
         self.assertEqual((flagged, stale), (0, {}))
+
+    def test_a_symlink_never_leads_into_a_skipped_folder(self):
+        os.makedirs(self.mount)
+        open(os.path.join(self.mount, "table.csv"), "w").close()
+        alias = os.path.join(self.tmp, "alias")                 # a link beside the mount, pointing into it
+        os.symlink(self.mount, alias)
+        deeper = os.path.join(self.tmp, "deeper")               # a link to the link, by a relative name
+        os.symlink("alias", deeper)
+        gone = os.path.join(self.tmp, "gone.txt")
+        self.write_config({"hygiene_skip_paths": [self.mount]})
+        flagged, stale, _looked, _out = self.check("the table is %s/table.csv" % alias, "the mount is %s" % alias,
+                                                   "or %s/table.csv" % deeper, "and %s is gone" % gone)
+        self.assertEqual(self.in_mount(), [])
+        self.assertEqual((flagged, stale), (1, {"m3": gone}))   # the links are not flagged, the gone file still is
+
+    def test_a_symlink_outside_the_skipped_folders_is_still_followed(self):
+        target = os.path.join(self.tmp, "real")
+        os.makedirs(target)
+        open(os.path.join(target, "here.txt"), "w").close()
+        os.symlink(target, os.path.join(self.tmp, "link"))
+        self.write_config({"hygiene_skip_paths": [self.mount]})
+        flagged, stale, _looked, _out = self.check("see %s/link/here.txt" % self.tmp, "and %s/link/gone.txt" % self.tmp)
+        self.assertEqual((flagged, stale), (1, {"m1": "%s/link/gone.txt" % self.tmp}))
+
+    def test_another_spelling_of_a_skipped_folder_is_never_looked_at(self):
+        cafe = os.path.join(self.tmp, "cafe\u0301")            # listed with the accent as two characters
+        self.write_config({"hygiene_skip_paths": [self.mount, cafe]})
+        flagged, stale, looked, _out = self.check(
+            "the table is %s/table.csv" % os.path.join(self.tmp, "MOUNT"),
+            "and %s/table.csv" % os.path.join(self.tmp, "caf\u00e9"))        # named with it as one
+        self.assertEqual([p for p in looked if "MOUNT" in p or "caf" in p], [])
+        self.assertEqual((flagged, stale), (0, {}))
+
+    def test_a_config_named_on_purpose_that_is_not_there_stops_the_check(self):
+        gone = os.path.join(self.tmp, "gone.txt")
+        dangling = os.path.join(self.home, ".claude", ".cortex_config")
+        for case in ("a CORTEX_CONFIG that names nothing", "the default config, a link to nothing"):
+            with self.subTest(case=case):
+                if case.startswith("the default"):
+                    os.environ.pop("CORTEX_CONFIG")
+                    os.symlink(os.path.join(self.tmp, "nowhere.json"), dangling)
+                summary = {}
+                flagged, stale, looked, out = self.check("%s is gone" % gone, summary=summary)
+                self.assertEqual((flagged, stale, looked), (0, {}, []))
+                self.assertIn("path_check_skipped", summary)
+
+    def test_a_fifo_where_the_config_goes_does_not_hold_the_check_up(self):
+        os.mkfifo(self.config)
+        answer = []
+        t = threading.Thread(target=lambda: answer.append(M.skip_folders()), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "reading the config waited on a FIFO")
+        self.assertEqual(answer[0][0], None)
+
+    def test_a_path_is_taken_only_as_a_whole_word(self):
+        # the front of a word that goes on with a character a path here does not take, and a path that starts in the
+        # middle of a word, are both paths nobody named
+        self.write_config({})
+        flagged, stale, looked, _out = self.check("the table is %s/a@b/home/table.csv" % self.tmp,
+                                                  "and x+/tmp/not-named-xyzzy.txt")
+        self.assertEqual((flagged, stale, looked), (0, {}, []))
 
     def test_a_folder_inside_a_longer_path_is_not_read_as_a_path_of_its_own(self):
         # a path under a folder the check does not read (a network mount, say) whose inner folder is named like one it

@@ -18,9 +18,11 @@ import hashlib
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import time
+import unicodedata
 import warnings
 from collections import defaultdict
 
@@ -33,10 +35,11 @@ RECALL_LOG = os.path.expanduser("~/.claude/.cortex_recall_log")
 ACTIVITY_FILE = os.path.expanduser("~/.claude/.cortex_activity")
 AUDIT_LOG = os.path.expanduser("~/.claude/.cortex_audit.jsonl")
 
-# Path patterns to extract from memory content: absolute paths under these common top-level folders, only where a path
-# starts (never a folder inside a longer path, a web address or a ~/ or ${HOME}/ path, which would be checked as a path
-# of its own)
-PATH_REGEX = re.compile(r'(?<![\w.\-/~}])(/(?:home|app|tmp|local|usr|dev)[/\w.\-]+)')
+# Path patterns to extract from memory content: absolute paths under these common top-level folders, taken only as a
+# whole word: one that starts after a space, a quote, a bracket or a separator, and ends before one. Never a folder inside a
+# longer path, a web address or a ~/ or ${HOME}/ path, which would be checked as a path of its own, and never the
+# front of a word that goes on with a character a path here does not take (that would be a path nobody named).
+PATH_REGEX = re.compile(r'''(?<![^\s`"'(\[<{,;:=|*])(/(?:home|app|tmp|local|usr|dev)[/\w.+\-]+)(?![^\s`"')\]>},;:|*!?])''')
 
 # Folders the path check never looks in: container-internal ones, plus every folder the user lists as hygiene_skip_paths
 # in the cortex config (network mounts that may be absent, or folders that must not be read)
@@ -52,28 +55,89 @@ def _config_path():
     return os.environ.get("CORTEX_CONFIG") or os.path.expanduser("~/.claude/.cortex_config")   # as settings_program's
 
 
+def _read_config(path):
+    """The config's JSON, {} when there is none at all, or None when it cannot be read. A config named on purpose
+    (CORTEX_CONFIG) that is not there, a link to nothing, or anything but a plain file (a FIFO would hold the hygiene up)
+    cannot be read: the folders it should list are then unknown."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+    except FileNotFoundError:
+        if os.environ.get("CORTEX_CONFIG") or os.path.lexists(path):
+            return None
+        return {}
+    except OSError:
+        return None
+    try:
+        with os.fdopen(fd, encoding="utf-8") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                return None
+            return json.load(fh)
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
 def skip_folders():
-    """(the folders never to look in, None), or (None, why the path check cannot run). A missing config adds none; a
+    """(the folders never to look in, None), or (None, why the path check cannot run). No config at all adds none; a
     config or list that cannot be read stops the check, since the folders it must not look in are then unknown."""
     path = _config_path()
-    try:
-        with open(path) as fh:
-            data = json.load(fh)
-    except FileNotFoundError:
-        data = {}
-    except (OSError, ValueError):
+    data = _read_config(path)
+    if data is None:
         return None, "the cortex config %s could not be read" % path
     if not isinstance(data, dict):
         return None, "the cortex config %s is not a JSON object" % path
     value = data.get(SKIP_KEY, [])
     if not isinstance(value, list) or not all(isinstance(v, str) and v.startswith("/") and v == v.strip()
-                                              for v in value):
+                                              and "\0" not in v for v in value):
         return None, "%s in %s is not a list of absolute folders" % (SKIP_KEY, path)
     return BUILTIN_SKIP + tuple("/" + os.path.normpath(v).lstrip("/") for v in value), None   # normpath keeps "//x"
 
 
+def _key(path):
+    """A path as compared with the folders: case and the two ways of writing an accented letter folded together, so a
+    folder on a disk that ignores them is not reached by another spelling (skipping more, never less)."""
+    return unicodedata.normalize("NFC", path).casefold()
+
+
 def _in_folder(path, folders):
-    return any(path == f or path.startswith(f.rstrip("/") + "/") for f in folders)
+    path = _key(path)
+    return any(path == f or path.startswith(f.rstrip("/") + "/") for f in map(_key, folders))
+
+
+MAX_LINKS = 40
+
+
+def _probe(path, folders):
+    """True when the path is there, False when it is not, None when finding out would mean looking into one of the
+    folders. It goes one part at a time from the top, with os.lstat (which never follows the part it looks at) and
+    os.readlink (which reads a link, not what it points to), and checks the path so far against the folders before
+    every look: a symlink that leads into a folder is never followed, wherever it sits. path is absolute and
+    normalised."""
+    done, todo, links = "/", path.split("/")[1:], 0
+    while todo:
+        part = todo.pop(0)
+        if part in ("", "."):
+            continue
+        if part == "..":
+            done = os.path.dirname(done)         # done holds no links, so its parent is the real one
+            continue
+        here = os.path.join(done, part)
+        if _in_folder(here, folders):
+            return None
+        try:
+            mode = os.lstat(here).st_mode
+            if not stat.S_ISLNK(mode):
+                done = here
+                continue
+            links += 1
+            if links > MAX_LINKS:
+                return False                     # a loop: os.path.exists says not there too
+            target = os.readlink(here)
+        except (OSError, ValueError):
+            return False                         # as os.path.exists: anything it cannot look at is not there
+        todo = target.split("/") + todo          # an absolute target starts again from the top
+        if target.startswith("/"):
+            done = "/"
+    return True
 
 
 def get_all_memories(col):
@@ -338,9 +402,9 @@ def phase_llm_dedup(col, memories):
 def phase_path_validation(col, memories, summary=None):
     """Check file paths mentioned in memories and flag broken ones.
 
-    Never looks in a folder skip_folders() names (a '..' cannot reach one: each path is normalised first), and checks
-    nothing when that list cannot be read (the reason goes into summary). A symlink under a checked folder is still
-    followed.
+    Never looks in a folder skip_folders() names: a '..' cannot reach one (each path is normalised first), nor a symlink
+    (_probe follows links one at a time and stops before one leads in), nor another spelling of its case. Checks nothing
+    when that list cannot be read (the reason goes into summary).
     Adds 'stale_path' to tags and 'stale_paths' to metadata for broken paths.
     NEVER deletes — just flags for awareness.
     """
@@ -367,8 +431,8 @@ def phase_path_validation(col, memories, summary=None):
             path = os.path.normpath(path)        # so a '..' cannot lead into a skipped folder
             if _in_folder(path, folders):
                 continue
-            # Check if the path exists on local filesystem
-            if not os.path.exists(path):
+            # Check if the path exists on local filesystem, never through a folder on the list
+            if _probe(path, folders) is False:
                 broken.append(path)
 
         if broken:
