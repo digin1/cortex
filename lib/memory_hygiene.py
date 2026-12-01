@@ -97,10 +97,12 @@ def skip_folders():
     # part named like a listed folder whose real name is not known yet is looked at meanwhile: it may be that folder
     # (round 9). The names are found in passes: a real name once known goes in as a folder instead of its name being
     # blocked, and a pass that finds none stops the check, since the folders not to look in are then unknown (rounds
-    # 10 and 11). An entry whose parent is not there, or lies in another listed folder, needs no block: nothing can
-    # reach it but through that folder, which no walk enters. One whose parent could not be looked at (no permission,
-    # a stale network handle) stops the check: where it really is cannot be known, and the part may answer again
-    # before the check is over (round 12).
+    # 10 and 11). An entry whose parent lies in another listed folder needs no block: nothing reaches it but through
+    # that folder, which no walk enters. One whose parent is not there needs none either: it is taken as not there,
+    # as os.path.exists takes it, and is listed as written. One whose real name cannot be known (a part that could
+    # not be looked at, a '..' after a listed folder, a folder matched only by ignoring case, a link chain too long,
+    # a link's target missing for a moment) stops the check: the part may answer again before the check is over
+    # (round 12).
     real, pending = [], list(listed)
     while pending:
         blocked = {_key(os.path.basename(f)) for f in pending}
@@ -121,15 +123,19 @@ def skip_folders():
     return BUILTIN_SKIP + listed + tuple(real), None
 
 
-def _walk(parts, folders, done="/", blocked=()):
+def _walk(parts, folders, done="/", blocked=(), strict=False):
     """(the real path of parts below done, None) with every link resolved, looking one part at a time with os.lstat
     and os.readlink and checking the path so far against folders before each look; (None, "inside") when it leads into
     one of them, (None, "blocked") when a part is named in blocked, (None, "gone") when a part is not there or links
     loop, (None, "unknown") when a part cannot be looked at (no permission, a stale network handle). done holds no
-    links."""
-    todo, links = list(parts), 0
+    links. strict (finding a skip folder's real name): every answer that leaves where the folder really is unknown is
+    "unknown" too: a listed folder met only by ignoring case, or with a '..' still to come (it may lead back out), a
+    link chain longer than MAX_LINKS, and a link's target or the link itself missing for a moment (review round 12)."""
+    todo, links, from_link = list(parts), 0, 0       # from_link: how many parts at the front came from a link
     while todo:
         part = todo.pop(0)
+        linked = from_link > 0
+        from_link -= linked
         if part in ("", "."):
             continue
         if part == "..":
@@ -137,23 +143,29 @@ def _walk(parts, folders, done="/", blocked=()):
             continue
         here = os.path.join(done, part)
         if _in_folder(here, folders):
+            if strict and (".." in todo or not _in_folder(here, folders, fold=False)):
+                return None, "unknown"
             return None, "inside"
         if _key(part) in blocked:
             return None, "blocked"
+        reading = False
         try:
             if not stat.S_ISLNK(os.lstat(here).st_mode):
                 done = here
                 continue
             links += 1
-            if links > MAX_LINKS:
-                return None, "gone"              # a loop: os.path.exists says not there too
+            if links > MAX_LINKS:                # a loop, or a chain too long: os.path.exists says not there too
+                return None, ("unknown" if strict else "gone")
+            reading = True
             target = os.readlink(here)
-        except (FileNotFoundError, NotADirectoryError):
-            return None, "gone"                  # not there: as os.path.exists
+        except (FileNotFoundError, NotADirectoryError):   # not there: as os.path.exists
+            return None, ("unknown" if strict and (linked or reading) else "gone")
         except (OSError, ValueError):
             return None, "unknown"               # could not be looked at: _probe takes it as not there (as
                                                  # os.path.exists); skip_folders stops the check
-        todo = target.split("/") + todo          # an absolute target starts again from the top
+        expanded = target.split("/")
+        from_link += len(expanded)
+        todo = expanded + todo                   # an absolute target starts again from the top
         if target.startswith("/"):
             done = "/"
     return done, None
@@ -167,7 +179,7 @@ def _real_parent(folder, others, blocked=()):
     the check only when a pass finds none). A folder that is itself a link
     is not followed: list its target too."""
     parent, name = os.path.split(folder)
-    done, why = _walk(parent.split("/")[1:], others, blocked=blocked)
+    done, why = _walk(parent.split("/")[1:], others, blocked=blocked, strict=True)
     real = os.path.join(done, name) if done else None
     return (real if real and real != folder else None), why
 
@@ -178,9 +190,10 @@ def _key(path):
     return unicodedata.normalize("NFC", path).casefold()
 
 
-def _in_folder(path, folders):
-    path = _key(path)
-    return any(path == f or path.startswith(f.rstrip("/") + "/") for f in map(_key, folders))
+def _in_folder(path, folders, fold=True):
+    if fold:
+        path, folders = _key(path), [_key(f) for f in folders]
+    return any(path == f or path.startswith(f.rstrip("/") + "/") for f in folders)
 
 
 MAX_LINKS = 40

@@ -50,14 +50,20 @@ if [ $EXIT_CODE -eq 124 ]; then
     echo "[cortex hygiene] Timed out after 5 minutes"
     exit 0
 fi
+if [ $EXIT_CODE -ne 0 ]; then        # a crash: nothing it printed is a summary
+    echo "[cortex hygiene] Memory hygiene failed (exit $EXIT_CODE)"
+    exit 0
+fi
 
 # Parse result for activity update
-MERGED=$(echo "$RESULT" | /usr/bin/python3 -c "
+if ! MERGED=$(echo "$RESULT" | /usr/bin/python3 -c "
 import sys, json
 try:
     raw = sys.stdin.read().strip()
     i = raw.rfind('\n{')               # the summary is printed last, as indented JSON: its first line is a bare {
     d = json.loads(raw[i + 1:] if i >= 0 else raw)
+    if not isinstance(d, dict) or d.get('status') == 'error':
+        sys.exit(1)
     parts = []
     if d.get('duplicates_merged', 0) > 0:
         parts.append(f\"-{d['duplicates_merged']} dupes\")
@@ -73,10 +79,12 @@ try:
         parts.append('path check skipped')
     if parts:
         print('hygiene: ' + ', '.join(parts))
-    else:
-        print('')
-except: print('')
-" 2>/dev/null)
+except Exception:
+    sys.exit(1)                      # no summary to read: the run failed
+" 2>/dev/null); then
+    echo "[cortex hygiene] Memory hygiene failed or gave no summary"
+    exit 0
+fi
 
 if [ -n "$MERGED" ]; then
     EXISTING=""

@@ -130,26 +130,49 @@ class HookActivityLine(unittest.TestCase):
     prints, as indented JSON after its log lines (review round 12: the parser read only the last line, so it never
     read the summary). A copy of the hook runs a stand-in hygiene in a throwaway home."""
 
-    def run_hook(self, summary):
+    def run_hook(self, body):
+        """(the activity line written, the hook's own output) for a stand-in hygiene whose Python source is body.
+        flock and timeout are stand-ins too, so the hook runs where they are missing (review round 12)."""
         import subprocess
         d = tempfile.mkdtemp(prefix="cortex-hook-", dir="/tmp")
         self.addCleanup(shutil.rmtree, d, True)
-        home = os.path.join(d, "home")
-        os.makedirs(os.path.join(d, "copy", "lib"))
-        os.makedirs(os.path.join(home, ".claude"))
+        home, bin_dir = os.path.join(d, "home"), os.path.join(d, "bin")
+        for folder in (os.path.join(d, "copy", "lib"), os.path.join(home, ".claude"), bin_dir):
+            os.makedirs(folder)
         shutil.copy(os.path.join(ROOT, "memory_hygiene.sh"), os.path.join(d, "copy", "memory_hygiene.sh"))
         with open(os.path.join(d, "copy", "lib", "memory_hygiene.py"), "w") as fh:
-            fh.write("import json\nprint('[hygiene] a log line')\nprint(json.dumps(%r, indent=2))\n" % summary)
-        subprocess.run(["bash", os.path.join(d, "copy", "memory_hygiene.sh")], env=dict(os.environ, HOME=home),
-                       capture_output=True, text=True, timeout=60)
+            fh.write(body)
+        for name, script in (("flock", "exit 0"), ("timeout", 'shift\nexec "$@"')):
+            with open(os.path.join(bin_dir, name), "w") as fh:
+                fh.write("#!/bin/sh\n" + script + "\n")
+            os.chmod(os.path.join(bin_dir, name), 0o755)
+        r = subprocess.run(["bash", os.path.join(d, "copy", "memory_hygiene.sh")], capture_output=True, text=True,
+                           env=dict(os.environ, HOME=home, PATH=bin_dir + os.pathsep + os.environ.get("PATH", "")),
+                           timeout=60)
         activity = os.path.join(home, ".claude", ".cortex_activity")
-        return open(activity).read() if os.path.exists(activity) else ""
+        return (open(activity).read() if os.path.exists(activity) else ""), r.stdout + r.stderr
+
+    @staticmethod
+    def summary(summary):
+        return "import json\nprint('[hygiene] a log line')\nprint(json.dumps(%r, indent=2))\n" % (summary,)
 
     def test_a_skipped_path_check_reaches_the_activity_line(self):
-        self.assertIn("hygiene: path check skipped", self.run_hook({"path_check_skipped": "a reason"}))
+        line, out = self.run_hook(self.summary({"path_check_skipped": "a reason"}))
+        self.assertIn("hygiene: path check skipped", line, out)
 
     def test_the_counts_reach_the_activity_line(self):
-        self.assertIn("hygiene: 2 stale", self.run_hook({"stale_paths_flagged": 2, "duplicates_merged": 0}))
+        line, out = self.run_hook(self.summary({"stale_paths_flagged": 2, "duplicates_merged": 0}))
+        self.assertIn("hygiene: 2 stale", line, out)
+
+    def test_a_run_that_failed_leaves_the_activity_line_alone(self):
+        # review round 12: a crash (or a JSON-looking line it printed) read as a run with nothing to report, or worse
+        for body in ("import json, sys\nprint(json.dumps({'stale_paths_flagged': 99}))\nsys.exit(1)\n",
+                     "raise RuntimeError('a stand-in hygiene that fails, for this test')\n",
+                     "import json\nprint(json.dumps({'status': 'error', 'message': 'x'}))\n"):
+            with self.subTest(body=body.splitlines()[-1][:40]):
+                line, out = self.run_hook(body)
+                self.assertEqual(line, "", out)
+                self.assertIn("failed", out)
 
 
 class PathCheck(unittest.TestCase):
@@ -355,6 +378,75 @@ class PathCheck(unittest.TestCase):
             if os.fspath(p) == target and not failed:
                 failed.append(p)
                 raise OSError(errno.EIO, "stale handle, for this test")
+            return true_lstat(p, *a, **kw)
+        summary = {}
+        with mock.patch.object(M.os, "lstat", side_effect=flaky):
+            self.check("the table is %s/table.csv" % self.mount, summary=summary)
+        self.assertEqual(self.in_mount(), [])
+        self.assertIn("path_check_skipped", summary)
+
+    def test_a_link_back_out_of_a_listed_folder_stops_the_check(self):
+        # review round 12: a parent walk that met a listed folder with a '..' still to come released the entry, though
+        # the '..' led back out; a later pass then looked inside the entry by its real name
+        os.makedirs(os.path.join(self.tmp, "gate"))
+        os.makedirs(os.path.join(self.tmp, "real", "mount", "deep"))
+        os.symlink("gate/../real", os.path.join(self.tmp, "via"))
+        self.mount = os.path.join(self.tmp, "real", "mount")
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "gate"), os.path.join(self.tmp, "via", "mount"),
+                                                  os.path.join(self.mount, "deep")]})
+        summary = {}
+        self.check("the table is %s/table.csv" % self.mount, summary=summary)
+        self.assertEqual(self.in_mount(), [])
+        self.assertIn("path_check_skipped", summary)
+
+    def test_a_folder_matched_only_by_ignoring_case_stops_the_check(self):
+        # review round 12: on a disk that tells case apart, a folder named like a listed one but for its case was taken
+        # for it, and the entry beyond it released
+        os.makedirs(os.path.join(self.tmp, "gate"))
+        try:
+            os.makedirs(os.path.join(self.tmp, "GATE"))
+        except FileExistsError:
+            self.skipTest("this disk does not tell case apart")
+        os.makedirs(os.path.join(self.tmp, "real", "mount", "deep"))
+        os.symlink("../real", os.path.join(self.tmp, "gate", "via"))
+        self.mount = os.path.join(self.tmp, "real", "mount")
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "GATE"),
+                                                  os.path.join(self.tmp, "gate", "via", "mount"),
+                                                  os.path.join(self.mount, "deep")]})
+        summary = {}
+        self.check("the table is %s/table.csv" % self.mount, summary=summary)
+        self.assertEqual(self.in_mount(), [])
+        self.assertIn("path_check_skipped", summary)
+
+    def test_a_link_chain_too_long_to_follow_stops_the_check(self):
+        # review round 12: a chain longer than the link limit read as "not there" though it leads somewhere
+        os.makedirs(os.path.join(self.tmp, "real", "mount"))
+        self.mount = os.path.join(self.tmp, "real", "mount")
+        previous = os.path.join(self.tmp, "real")
+        for n in range(M.MAX_LINKS + 1):
+            link = os.path.join(self.tmp, "chain%d" % n)
+            os.symlink(previous, link)
+            previous = link
+        self.write_config({"hygiene_skip_paths": [os.path.join(previous, "mount")]})
+        summary = {}
+        self.check("the table is %s/table.csv" % self.mount, summary=summary)
+        self.assertEqual(self.in_mount(), [])
+        self.assertIn("path_check_skipped", summary)
+
+    def test_a_link_target_missing_for_a_moment_stops_the_check(self):
+        # review round 12: a link whose target was missing for a moment read as "not there" (the entry known only as
+        # written), and the check could then look inside it by its real name
+        real = os.path.join(self.tmp, "realroot")
+        os.makedirs(os.path.join(real, "mount"))
+        os.symlink(real, os.path.join(self.tmp, "linkroot"))
+        self.mount = os.path.join(real, "mount")
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "linkroot", "mount")]})
+        true_lstat, failed, target = os.lstat, [], os.path.realpath(real)
+
+        def flaky(p, *a, **kw):
+            if os.fspath(p) == target and not failed:
+                failed.append(p)
+                raise FileNotFoundError(errno.ENOENT, "gone for a moment, for this test")
             return true_lstat(p, *a, **kw)
         summary = {}
         with mock.patch.object(M.os, "lstat", side_effect=flaky):
