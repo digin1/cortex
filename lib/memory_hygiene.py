@@ -98,11 +98,11 @@ def skip_folders():
     # (round 9). The names are found in passes: a real name once known goes in as a folder instead of its name being
     # blocked, and a pass that finds none stops the check, since the folders not to look in are then unknown (rounds
     # 10 and 11). An entry whose parent lies in another listed folder needs no block: nothing reaches it but through
-    # that folder, which no walk enters. One whose parent is not there needs none either: it is taken as not there,
-    # as os.path.exists takes it, and is listed as written. One whose real name cannot be known (a part that could
-    # not be looked at, a '..' after a listed folder, a folder matched only by ignoring case, a link chain too long,
-    # a link's target missing for a moment) stops the check: the part may answer again before the check is over
-    # (round 12).
+    # that folder, which no walk enters. One whose parent is not there (with no link on the way) needs none either: it
+    # is taken as not there, as os.path.exists takes it, and is listed as written. One met only by ignoring case waits
+    # a pass, as a blocked name does. One whose real name cannot be known (see _walk's strict) stops the check: finding
+    # out would mean looking where a listed folder may be, or the part may answer again before the check is over
+    # (rounds 12 and 13).
     real, pending = [], list(listed)
     while pending:
         blocked = {_key(os.path.basename(f)) for f in pending}
@@ -112,8 +112,9 @@ def skip_folders():
             if why == "blocked":
                 left.append(f)
             elif why == "unknown":
-                return None, ("%s in %s: the real name of %s cannot be found: a part on the way to it could not be "
-                              "looked at" % (SKIP_KEY, path, f))
+                return None, ("%s in %s: where %s really is cannot be known: a part on the way to it could not be "
+                              "looked at, a link on the way leads to nothing or through too many links, or the way "
+                              "meets another listed folder with a '..' still to come" % (SKIP_KEY, path, f))
             elif alias:          # "gone" and "inside" give none and need no block
                 real.append(alias)
         if len(left) == len(pending):
@@ -129,13 +130,13 @@ def _walk(parts, folders, done="/", blocked=(), strict=False):
     one of them, (None, "blocked") when a part is named in blocked, (None, "gone") when a part is not there or links
     loop, (None, "unknown") when a part cannot be looked at (no permission, a stale network handle). done holds no
     links. strict (finding a skip folder's real name): every answer that leaves where the folder really is unknown is
-    "unknown" too: a listed folder met only by ignoring case, or with a '..' still to come (it may lead back out), a
-    link chain longer than MAX_LINKS, and a link's target or the link itself missing for a moment (review round 12)."""
-    todo, links, from_link = list(parts), 0, 0       # from_link: how many parts at the front came from a link
+    "unknown" too: a listed folder met with a '..' still to come (it may lead back out), a link chain longer than
+    MAX_LINKS, and a part not there once any link has been followed (past a link the real name is not the written one,
+    and the part may appear under its real name before the check is over; rounds 12 and 13); a listed folder met only
+    by ignoring case is "blocked" (skip_folders tries it again once more real names are known, round 13)."""
+    todo, links = list(parts), 0
     while todo:
         part = todo.pop(0)
-        linked = from_link > 0
-        from_link -= linked
         if part in ("", "."):
             continue
         if part == "..":
@@ -143,12 +144,13 @@ def _walk(parts, folders, done="/", blocked=(), strict=False):
             continue
         here = os.path.join(done, part)
         if _in_folder(here, folders):
-            if strict and (".." in todo or not _in_folder(here, folders, fold=False)):
+            if strict and ".." in todo:
                 return None, "unknown"
+            if strict and not _in_folder(here, folders, fold=False):
+                return None, "blocked"
             return None, "inside"
         if _key(part) in blocked:
             return None, "blocked"
-        reading = False
         try:
             if not stat.S_ISLNK(os.lstat(here).st_mode):
                 done = here
@@ -156,16 +158,13 @@ def _walk(parts, folders, done="/", blocked=(), strict=False):
             links += 1
             if links > MAX_LINKS:                # a loop, or a chain too long: os.path.exists says not there too
                 return None, ("unknown" if strict else "gone")
-            reading = True
             target = os.readlink(here)
         except (FileNotFoundError, NotADirectoryError):   # not there: as os.path.exists
-            return None, ("unknown" if strict and (linked or reading) else "gone")
+            return None, ("unknown" if strict and links else "gone")
         except (OSError, ValueError):
             return None, "unknown"               # could not be looked at: _probe takes it as not there (as
                                                  # os.path.exists); skip_folders stops the check
-        expanded = target.split("/")
-        from_link += len(expanded)
-        todo = expanded + todo                   # an absolute target starts again from the top
+        todo = target.split("/") + todo          # an absolute target starts again from the top
         if target.startswith("/"):
             done = "/"
     return done, None
@@ -839,11 +838,17 @@ def run_hygiene():
 
 
 def main():
+    """Print the summary as JSON; with --summary-fd=3 (memory_hygiene.sh) write it to fd 3 alone, so nothing else
+    printed (a warning at shutdown, say) can be read for it (review round 13)."""
     try:
-        summary = run_hygiene()
-        print(json.dumps(summary, indent=2))
+        summary = json.dumps(run_hygiene(), indent=2)
     except Exception as e:
-        print(json.dumps({"status": "error", "message": str(e)}))
+        summary = json.dumps({"status": "error", "message": str(e)})
+    if sys.argv[1:] == ["--summary-fd=3"]:
+        with os.fdopen(3, "w", encoding="utf-8") as report:
+            print(summary, file=report)
+    else:
+        print(summary)
 
 
 if __name__ == "__main__":

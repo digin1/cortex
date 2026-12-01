@@ -43,7 +43,8 @@ touch "$COOLDOWN_FILE"
 echo "[cortex hygiene] Starting memory hygiene..."
 
 # Run hygiene with a 5-minute timeout to prevent runaway processes
-RESULT=$(timeout 300 /usr/bin/python3 -W ignore "$LIB/memory_hygiene.py" 2>&1)
+# The summary comes on fd 3 alone: nothing else it prints (a warning at shutdown, say) can be read for it.
+RESULT=$(timeout 300 /usr/bin/python3 -W ignore "$LIB/memory_hygiene.py" --summary-fd=3 3>&1 >/dev/null 2>&1)
 EXIT_CODE=$?
 
 if [ $EXIT_CODE -eq 124 ]; then
@@ -59,11 +60,12 @@ fi
 if ! MERGED=$(echo "$RESULT" | /usr/bin/python3 -c "
 import sys, json
 try:
-    raw = sys.stdin.read().strip()
-    i = raw.rfind('\n{')               # the summary is printed last, as indented JSON: its first line is a bare {
-    d = json.loads(raw[i + 1:] if i >= 0 else raw)
+    d = json.load(sys.stdin)           # the whole of fd 3: one JSON object
     if not isinstance(d, dict) or d.get('status') == 'error':
         sys.exit(1)
+    if d.get('status') == 'skipped':   # it chose to do nothing (too few memories, say): said, not on the activity line
+        print('skipped (%s)' % d.get('reason', 'no reason given'))
+        sys.exit(0)
     parts = []
     if d.get('duplicates_merged', 0) > 0:
         parts.append(f\"-{d['duplicates_merged']} dupes\")
@@ -86,7 +88,9 @@ except Exception:
     exit 0
 fi
 
-if [ -n "$MERGED" ]; then
+if [[ "$MERGED" == "skipped ("* ]]; then
+    echo "[cortex hygiene] Memory hygiene $MERGED"
+elif [ -n "$MERGED" ]; then
     EXISTING=""
     if [ -f "$ACTIVITY_FILE" ]; then
         EXISTING=$(cat "$ACTIVITY_FILE" 2>/dev/null)

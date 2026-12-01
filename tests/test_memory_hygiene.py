@@ -153,8 +153,12 @@ class HookActivityLine(unittest.TestCase):
         return (open(activity).read() if os.path.exists(activity) else ""), r.stdout + r.stderr
 
     @staticmethod
-    def summary(summary):
-        return "import json\nprint('[hygiene] a log line')\nprint(json.dumps(%r, indent=2))\n" % (summary,)
+    def summary(summary, after=""):
+        """A stand-in that logs, writes its summary where the hook asks for it (fd 3), then runs after."""
+        return ("import json, os, sys\nprint('[hygiene] a log line')\n"
+                "assert sys.argv[1:] == ['--summary-fd=3'], sys.argv\n"
+                "with os.fdopen(3, 'w') as report:\n    report.write(json.dumps(%r, indent=2) + '\\n')\n%s"
+                % (summary, after))
 
     def test_a_skipped_path_check_reaches_the_activity_line(self):
         line, out = self.run_hook(self.summary({"path_check_skipped": "a reason"}))
@@ -164,11 +168,48 @@ class HookActivityLine(unittest.TestCase):
         line, out = self.run_hook(self.summary({"stale_paths_flagged": 2, "duplicates_merged": 0}))
         self.assertIn("hygiene: 2 stale", line, out)
 
+    def test_what_is_printed_after_the_summary_does_not_change_it(self):
+        # review round 13: a warning at shutdown (plain text, or JSON-looking) came after the summary on the same
+        # stream, so a good run read as failed, or got another run's counts
+        for after in ("sys.stderr.write('a warning at shutdown\\n')\n",
+                      "sys.stderr.write(json.dumps({'stale_paths_flagged': 99}) + '\\n')\n"):
+            with self.subTest(after=after[:40]):
+                line, out = self.run_hook(self.summary({"stale_paths_flagged": 2}, after))
+                self.assertIn("hygiene: 2 stale", line, out)
+                self.assertNotIn("99", line)
+
+    def test_a_skipped_or_quiet_run_is_not_called_failed(self):
+        # review round 13: a run that skipped every phase (too few memories) read as "No changes needed"; one with
+        # nothing to report must not read as failed either
+        line, out = self.run_hook(self.summary({"status": "skipped", "reason": "too few memories"}))
+        self.assertEqual(line, "", out)
+        self.assertIn("skipped (too few memories)", out)
+        self.assertNotIn("failed", out)
+        line, out = self.run_hook(self.summary({"duplicates_merged": 0, "stale_paths_flagged": 0}))
+        self.assertEqual(line, "", out)
+        self.assertIn("No changes needed", out)
+        self.assertNotIn("failed", out)
+
+    def test_the_hygiene_writes_its_summary_where_the_hook_asks(self):
+        # review round 13: with --summary-fd=3 the summary goes to fd 3 only, as one JSON object
+        import subprocess
+        r, w = os.pipe()
+        code = ("import os, sys\nsys.path.insert(0, %r)\nos.dup2(%d, 3)\nimport memory_hygiene as M\n"
+                "M.run_hygiene = lambda: {'stale_paths_flagged': 1}\nsys.argv = ['x', '--summary-fd=3']\nM.main()\n"
+                % (os.path.join(ROOT, "lib"), w))
+        p = subprocess.run([sys.executable, "-c", code], pass_fds=(w,), capture_output=True, text=True, timeout=120,
+                           env=dict(os.environ, LD_LIBRARY_PATH=""))
+        os.close(w)
+        with os.fdopen(r) as fh:
+            self.assertEqual(json.load(fh), {"stale_paths_flagged": 1}, p.stderr[-300:])
+        self.assertNotIn("stale_paths_flagged", p.stdout)
+
     def test_a_run_that_failed_leaves_the_activity_line_alone(self):
         # review round 12: a crash (or a JSON-looking line it printed) read as a run with nothing to report, or worse
         for body in ("import json, sys\nprint(json.dumps({'stale_paths_flagged': 99}))\nsys.exit(1)\n",
                      "raise RuntimeError('a stand-in hygiene that fails, for this test')\n",
-                     "import json\nprint(json.dumps({'status': 'error', 'message': 'x'}))\n"):
+                     "import json\nprint(json.dumps({'status': 'error', 'message': 'x'}))\n",
+                     "import json\nprint(json.dumps({'stale_paths_flagged': 99}))\n"):     # exit 0, no summary
             with self.subTest(body=body.splitlines()[-1][:40]):
                 line, out = self.run_hook(body)
                 self.assertEqual(line, "", out)
@@ -354,7 +395,7 @@ class PathCheck(unittest.TestCase):
         os.makedirs(os.path.join(self.tmp, "work", "data", "raw"))
         os.makedirs(os.path.join(self.tmp, "mnt"))
         gone = os.path.join(self.tmp, "gone.txt")
-        for first in ([os.path.join(self.tmp, "absent", "data")],                                  # parent not there
+        for first in ([os.path.join(os.path.realpath(self.tmp), "absent", "data")],               # parent not there
                       [os.path.join(self.tmp, "mnt"), os.path.join(self.tmp, "mnt", "data")]):  # under a listed one
             with self.subTest(first=first[-1]):
                 self.write_config({"hygiene_skip_paths": first + [os.path.join(self.tmp, "work", "data", "raw")]})
@@ -402,11 +443,7 @@ class PathCheck(unittest.TestCase):
     def test_a_folder_matched_only_by_ignoring_case_stops_the_check(self):
         # review round 12: on a disk that tells case apart, a folder named like a listed one but for its case was taken
         # for it, and the entry beyond it released
-        os.makedirs(os.path.join(self.tmp, "gate"))
-        try:
-            os.makedirs(os.path.join(self.tmp, "GATE"))
-        except FileExistsError:
-            self.skipTest("this disk does not tell case apart")
+        os.makedirs(os.path.join(self.tmp, "gate"))       # GATE is only a spelling in the config: no disk is asked
         os.makedirs(os.path.join(self.tmp, "real", "mount", "deep"))
         os.symlink("../real", os.path.join(self.tmp, "gate", "via"))
         self.mount = os.path.join(self.tmp, "real", "mount")
@@ -431,7 +468,7 @@ class PathCheck(unittest.TestCase):
         summary = {}
         self.check("the table is %s/table.csv" % self.mount, summary=summary)
         self.assertEqual(self.in_mount(), [])
-        self.assertIn("path_check_skipped", summary)
+        self.assertIn("too many links", summary.get("path_check_skipped", ""))
 
     def test_a_link_target_missing_for_a_moment_stops_the_check(self):
         # review round 12: a link whose target was missing for a moment read as "not there" (the entry known only as
@@ -453,6 +490,69 @@ class PathCheck(unittest.TestCase):
             self.check("the table is %s/table.csv" % self.mount, summary=summary)
         self.assertEqual(self.in_mount(), [])
         self.assertIn("path_check_skipped", summary)
+
+    def test_a_folder_missing_past_a_link_stops_the_check(self):
+        # review round 13: a part after a followed link that was not there (for a moment) read as an ordinary absence,
+        # so the entry was known only by its written name and the check could look inside it by its real one
+        r = os.path.join(self.tmp, "r")
+        os.makedirs(os.path.join(r, "missing", "mount"))
+        os.makedirs(os.path.join(self.tmp, "a"))
+        os.symlink(r, os.path.join(self.tmp, "a", "link"))
+        self.mount = os.path.join(r, "missing", "mount")
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "a", "link", "missing", "mount")]})
+        true_lstat, failed, target = os.lstat, [], os.path.join(os.path.realpath(r), "missing")
+
+        def flaky(p, *a, **kw):
+            if os.fspath(p) == target and not failed:
+                failed.append(p)
+                raise FileNotFoundError(errno.ENOENT, "not there for a moment, for this test")
+            return true_lstat(p, *a, **kw)
+        summary = {}
+        with mock.patch.object(M.os, "lstat", side_effect=flaky):
+            self.check("the table is %s/table.csv" % self.mount, summary=summary)
+        self.assertTrue(failed)
+        self.assertEqual(self.in_mount(), [])
+        self.assertIn("path_check_skipped", summary)
+
+    def test_a_link_that_goes_between_two_looks_stops_the_check(self):
+        # review round 13: a link seen by os.lstat and gone by os.readlink read as "not there"
+        real = os.path.join(self.tmp, "realroot")
+        os.makedirs(os.path.join(real, "mount"))
+        os.symlink(real, os.path.join(self.tmp, "linkroot"))
+        self.mount = os.path.join(real, "mount")
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "linkroot", "mount")]})
+        true_readlink, failed = os.readlink, []
+        link = os.path.join(os.path.realpath(self.tmp), "linkroot")       # realpath: macOS's /tmp is a link
+
+        def flaky(p, *a, **kw):
+            if os.fspath(p) == link and not failed:
+                failed.append(p)
+                raise FileNotFoundError(errno.ENOENT, "gone between two looks, for this test")
+            return true_readlink(p, *a, **kw)
+        summary = {}
+        with mock.patch.object(M.os, "readlink", side_effect=flaky):
+            self.check("the table is %s/table.csv" % self.mount, summary=summary)
+        self.assertTrue(failed)
+        self.assertEqual(self.in_mount(), [])
+        self.assertIn("path_check_skipped", summary)
+
+    def test_a_folder_matched_only_by_ignoring_case_waits_for_its_exact_real_name(self):
+        # review round 13: a match only by ignoring case stopped the check at once, before a later entry could give
+        # the exact real name that settles it; it now waits a pass (and stops only if no pass settles it)
+        os.makedirs(os.path.join(self.tmp, "gate", "child"))
+        os.symlink(self.tmp, os.path.join(self.tmp, "via"))
+        self.mount = os.path.join(self.tmp, "gate")
+        gone = os.path.join(self.tmp, "gone.txt")
+        entries = [os.path.join(self.tmp, "gate", "child"), os.path.join(self.tmp, "GATE"),
+                   os.path.join(self.tmp, "via", "gate")]
+        for order in (entries, entries[::-1]):
+            with self.subTest(first=order[0][-10:]):
+                self.write_config({"hygiene_skip_paths": order})
+                summary = {}
+                flagged, stale, _looked, _out = self.check("%s is gone" % gone, summary=summary)
+                self.assertNotIn("path_check_skipped", summary)
+                self.assertEqual((flagged, stale), (1, {"m0": gone}))
+                self.assertEqual(self.in_mount(), [])
 
     def test_two_folders_each_named_inside_the_others_parent_stop_the_check(self):
         # review round 11: when no pass can find a real name without looking where another listed folder may be, the
