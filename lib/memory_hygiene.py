@@ -96,15 +96,22 @@ def skip_folders():
     # each also by its real name, the links in its parent resolved: _probe compares real paths (review round 8). No
     # part named like a listed folder is looked at meanwhile: it may be one, by a real name not yet known (round 9)
     blocked = {_key(os.path.basename(f)) for f in listed}
-    real = (_real_parent(f, BUILTIN_SKIP + tuple(o for o in listed if o != f), blocked) for f in listed)
-    return BUILTIN_SKIP + listed + tuple(r for r in real if r), None
+    real = []
+    for f in listed:
+        alias, why = _real_parent(f, BUILTIN_SKIP + tuple(o for o in listed if o != f), blocked)
+        if why == "blocked":     # its real name cannot be found without looking where a listed folder may be: the
+            return None, ("%s in %s: the real name of %s cannot be found without looking where a listed folder "
+                          "may be" % (SKIP_KEY, path, f))     # folders not to look in are unknown (review round 10)
+        if alias:
+            real.append(alias)
+    return BUILTIN_SKIP + listed + tuple(real), None
 
 
 def _walk(parts, folders, done="/", blocked=()):
     """(the real path of parts below done, None) with every link resolved, looking one part at a time with os.lstat
     and os.readlink and checking the path so far against folders before each look; (None, "inside") when it leads into
-    one of them or a part is named in blocked, (None, "gone") when a part is not there or cannot be looked at, or
-    links loop. done holds no links."""
+    one of them, (None, "blocked") when a part is named in blocked, (None, "gone") when a part is not there or cannot
+    be looked at, or links loop. done holds no links."""
     todo, links = list(parts), 0
     while todo:
         part = todo.pop(0)
@@ -114,8 +121,10 @@ def _walk(parts, folders, done="/", blocked=()):
             done = os.path.dirname(done)         # done holds no links, so its parent is the real one
             continue
         here = os.path.join(done, part)
-        if _in_folder(here, folders) or _key(part) in blocked:
+        if _in_folder(here, folders):
             return None, "inside"
+        if _key(part) in blocked:
+            return None, "blocked"
         try:
             if not stat.S_ISLNK(os.lstat(here).st_mode):
                 done = here
@@ -133,14 +142,15 @@ def _walk(parts, folders, done="/", blocked=()):
 
 
 def _real_parent(folder, others, blocked=()):
-    """folder by its real name (the links in its parent resolved), or None when that is how it is written or cannot be
-    found out. Only the parent's parts are looked at, never the folder itself (a mount that may hang), and none inside
-    another listed folder, nor any named like one (blocked). A folder that is itself a link is not followed: list its
-    target too. None also when the parent leads into another listed folder: that one covers it."""
+    """(folder by its real name, the links in its parent resolved, or None when that is how it is written or cannot be
+    found out; _walk's reason). Only the parent's parts are looked at, never the folder itself (a mount that may hang),
+    none inside another listed folder ("inside": the spelled name stands; if a link in that folder leads out, list its
+    target too) and none named like one ("blocked": skip_folders then stops the check). A folder that is itself a link
+    is not followed: list its target too."""
     parent, name = os.path.split(folder)
-    done, _why = _walk(parent.split("/")[1:], others, blocked=blocked)
+    done, why = _walk(parent.split("/")[1:], others, blocked=blocked)
     real = os.path.join(done, name) if done else None
-    return real if real and real != folder else None
+    return (real if real and real != folder else None), why
 
 
 def _key(path):
@@ -161,8 +171,8 @@ def _probe(path, folders):
     """True when the path is there, False when it is not, None when finding out would mean looking into one of the
     folders. It goes one part at a time from the top, with os.lstat (which never follows the part it looks at) and
     os.readlink (which reads a link, not what it points to), and checks the path so far against the folders before
-    every look: a symlink that leads into a folder is never followed, wherever it sits. path is absolute and
-    normalised."""
+    every look: a symlink that leads into a folder is never followed, wherever it sits. path is absolute, as written
+    (a '..' is taken after the links before it)."""
     done, why = _walk(path.split("/")[1:], folders)
     return True if done else (None if why == "inside" else False)
 

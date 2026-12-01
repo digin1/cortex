@@ -89,7 +89,6 @@ class DocumentedWriter(unittest.TestCase):
     def test_a_writer_waits_for_another_that_holds_the_lock(self):
         # review round 9: two writers could each read the old config and the second undo the first one's change
         import fcntl
-        import shlex
         import subprocess
         import time
         d = tempfile.mkdtemp(prefix="cortex-writer-", dir="/tmp")
@@ -268,6 +267,22 @@ class PathCheck(unittest.TestCase):
                 flagged, stale, _looked, _out = self.check("the table is %s/table.csv" % self.mount)
                 self.assertEqual(self.in_mount(), [])
                 self.assertEqual((flagged, stale), (0, {}))
+
+    def test_a_part_named_like_another_entry_stops_the_check_instead_of_dropping_a_real_name(self):
+        # review round 10: a parent part named like another entry stopped the real-name search and the entry's real
+        # name was dropped, so the check then looked inside it by that name
+        srv = os.path.join(self.tmp, "srv", "projects")
+        os.makedirs(os.path.join(srv, "data", "raw"))
+        open(os.path.join(srv, "data", "raw", "x.csv"), "w").close()
+        os.makedirs(os.path.join(self.tmp, "mnt", "data"))
+        os.symlink(srv, os.path.join(self.tmp, "projects"))
+        self.mount = os.path.join(srv, "data", "raw")
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "mnt", "data"),
+                                                  os.path.join(self.tmp, "projects", "data", "raw")]})
+        summary = {}
+        flagged, stale, _looked, _out = self.check("the table is %s/x.csv" % self.mount, summary=summary)
+        self.assertEqual(self.in_mount(), [])
+        self.assertIn("path_check_skipped", summary)
 
     def test_a_skip_entry_with_dot_dot_stops_the_check(self):
         # review round 9: '..' after a link names another folder than normpath reads it as

@@ -189,9 +189,10 @@ def index_lines():
 def unpushed_commits():
     """The commits a push of HEAD to REMOTE would send: HEAD's history less what REMOTE's branches have (as last
     fetched); all of it when REMOTE has no branch. Another remote's branches never count as sent."""
-    _checkout()                      # HEAD must resolve: a branch with no commit, or a HEAD git cannot read, is an
+    # HEAD must resolve: a branch with no commit, or a HEAD git cannot read, is an error, never "nothing to push"
+    _checkout()
     have = _git("for-each-ref", "--format=%(objectname)", "refs/remotes/%s/" % REMOTE).split()
-    return _git("rev-list", "HEAD", *(["--not"] + have if have else [])).split()   # error, never "nothing to push"
+    return _git("rev-list", "HEAD", *(["--not"] + have if have else [])).split()
 
 
 def unpushed_lines():
@@ -461,7 +462,7 @@ class ScratchRepo(unittest.TestCase):
         # review round 9: binary files were read for ASCII runs only, so an accented name of six letters was split
         self.commit("base", README__md="base\n")
         self.pushed()
-        self.commit("add it", data__bin="\0r\u00e9seau\0")
+        self.commit("add it", data__bin=b"\0r\xc3\xa9seau\0")         # the bytes, whatever the locale
         self.commit("drop it", data__bin=None)
         self.assertIn("data.bin", self.names(findings([("a made-up word", "r\u00e9seau")], [], unpushed_lines())))
 
