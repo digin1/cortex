@@ -334,26 +334,28 @@ cat ~/.claude/.cortex_config 2>/dev/null || echo '{}'
 # Write: KEY and VALUE go in as arguments, never into the code; VALUE is JSON in single quotes, e.g. false, or
 # '["/home/YOUR_USERNAME/nas"]' for hygiene_skip_paths (a ' inside it is written '\'')
 python3 - KEY 'VALUE' <<'PY'
-import json, os, sys, tempfile
+import fcntl, json, os, sys, tempfile
 f = os.path.realpath(os.environ.get("CORTEX_CONFIG") or os.path.expanduser("~/.claude/.cortex_config"))
-try:
-    with open(f) as fh:
-        cfg = json.load(fh)
-except FileNotFoundError:
-    cfg = {}
-# any other error: stop and tell the user the config cannot be read; never write over it
-if not isinstance(cfg, dict):
-    sys.exit("the cortex config is not a JSON object: not changed")
-cfg[sys.argv[1]] = json.loads(sys.argv[2])
-fd, tmp = tempfile.mkstemp(dir=os.path.dirname(f), prefix=".cortex_config.")
-try:
-    os.fchmod(fd, os.stat(f).st_mode & 0o7777)    # the config keeps its mode (a link is written through, above)
-except FileNotFoundError:
-    pass
-with os.fdopen(fd, "w") as out:
-    json.dump(cfg, out, indent=2)
-    out.write("\n")
-os.replace(tmp, f)    # whole or not at all: the daily check never reads half a file
+with open(f + ".lock", "a") as lock:      # one writer at a time: none undoes another's change
+    fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+    try:
+        with open(f) as fh:
+            cfg = json.load(fh)
+    except FileNotFoundError:
+        cfg = {}
+    # any other error: stop and tell the user the config cannot be read; never write over it
+    if not isinstance(cfg, dict):
+        sys.exit("the cortex config is not a JSON object: not changed")
+    cfg[sys.argv[1]] = json.loads(sys.argv[2])
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(f), prefix=".cortex_config.")
+    try:
+        os.fchmod(fd, os.stat(f).st_mode & 0o7777)    # the config keeps its mode (a link is written through, above)
+    except FileNotFoundError:
+        pass
+    with os.fdopen(fd, "w") as out:
+        json.dump(cfg, out, indent=2)
+        out.write("\n")
+    os.replace(tmp, f)    # whole or not at all: the daily check never reads half a file
 PY
 ```
 

@@ -7,8 +7,8 @@ names no file, is an error.
 Three things are checked, file names included:
 - the files git would publish as they are now (tracked ones and new ones not ignored, this one included), each read
   as git would take it: a symlink as the text it points with (what it points to is never opened), a binary file
-  (a NUL in its first 8 KB) as the runs of 6 or more printable characters in it, as `strings` reads one (shorter runs
-  in an image's bytes spell short names by chance);
+  (a NUL in its first 8 KB) as the runs of 6 or more printable characters in it, read as UTF-8, as `strings` reads
+  one (shorter runs in an image's bytes spell short names by chance); a folder that is a link is never read through;
 - what is staged, which is what the next commit takes (a staged line cleaned only in the working tree is still there);
 - what a push of HEAD to the public remote would send (origin; CORTEX_PUBLIC_REMOTE names another): every file in
   every commit on HEAD that the public remote's branches, as last fetched, do not have, whole (an empty or binary
@@ -25,6 +25,7 @@ allowed text exempts only a match that lies wholly inside it in that file, never
 
 Run: cd ~/.claude/skills/cortex && LD_LIBRARY_PATH="" python3 -m pytest tests/test_public_text.py -q -p no:qt
 """
+import errno
 import json
 import os
 import re
@@ -33,6 +34,7 @@ import stat
 import subprocess
 import tempfile
 import unittest
+from itertools import groupby
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LOCAL = os.environ.get("CORTEX_PUBLIC_GUARD") or os.path.expanduser("~/.claude/.cortex_public_guard.json")
@@ -55,12 +57,15 @@ def local_rules():
     """(forbidden, allowed) from LOCAL, or None when the default file is not there. A file that cannot be read, or a
     CORTEX_PUBLIC_GUARD that names no file, raises: the test errors rather than check less."""
     try:
-        with open(LOCAL) as fh:
-            data = json.load(fh)
+        fd = os.open(LOCAL, os.O_RDONLY | os.O_NONBLOCK)
     except FileNotFoundError:
-        if os.environ.get("CORTEX_PUBLIC_GUARD"):
-            raise                                    # a path given on purpose that is not there: an error, not a skip
+        if os.environ.get("CORTEX_PUBLIC_GUARD") or os.path.lexists(LOCAL):
+            raise                    # a path given on purpose, or a link to nothing (review round 9): an error, not a skip
         return None
+    with os.fdopen(fd, encoding="utf-8") as fh:
+        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+            raise AssertionError("the local list %s is not a plain file" % LOCAL)
+        data = json.load(fh)
     return [tuple(x) for x in data["forbidden"]], [tuple(x) for x in data.get("allowed", [])]
 
 
@@ -94,28 +99,48 @@ def published_files():
 
 
 def _text(data):
-    """A file's lines; for a binary one, its printable runs (see the module's docstring)."""
-    if b"\0" in data[:8192]:
-        return [run.decode("ascii") for run in re.findall(rb"[\x20-\x7e\t]{6,}", data)]
-    return data.decode("utf-8", errors="replace").splitlines()
+    """A file's lines; for a binary one, its printable runs of 6 or more characters, read as UTF-8 so an accented name
+    is not split (review round 9; bytes that are not UTF-8 end a run)."""
+    if b"\0" not in data[:8192]:
+        return data.decode("utf-8", errors="replace").splitlines()
+    runs = ("".join(chars) for printable, chars in groupby(data.decode("utf-8", errors="surrogateescape"),
+                                                           key=lambda c: c.isprintable() or c == "\t") if printable)
+    return [run for run in runs if len(run) >= 6]
 
 
 def text_lines(rel):
-    """A file as git would publish it from the working tree: a symlink's own text, never what it points to."""
-    path = os.path.join(ROOT, rel)
+    """A file as git would publish it from the working tree: a symlink's own text, never what it points to, and
+    never through a folder that is a link (review round 9: a tracked folder replaced by a link outside the checkout
+    had its files read). Each folder is opened without following links; one that is missing or a link means no
+    working-tree copy (the staged one is still checked)."""
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+    parent = os.open(ROOT, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        mode = os.lstat(path).st_mode
-    except FileNotFoundError:                        # deleted in the working tree: its staged copy is still checked
-        return []
-    if stat.S_ISLNK(mode):
-        return os.readlink(path).splitlines()
-    if not stat.S_ISREG(mode):                       # a submodule's folder: only its name is published
-        return []
-    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)   # a file that cannot be read fails the test
-    with os.fdopen(fd, "rb") as fh:
-        if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
-            raise AssertionError("%s changed while it was read" % rel)
-        return _text(fh.read())
+        *parts, name = rel.split("/")
+        for part in parts:
+            try:
+                child = os.open(part, flags, dir_fd=parent)
+            except OSError as e:
+                if e.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                    return []
+                raise
+            os.close(parent)
+            parent = child
+        try:
+            mode = os.lstat(name, dir_fd=parent).st_mode
+        except FileNotFoundError:                    # deleted in the working tree: its staged copy is still checked
+            return []
+        if stat.S_ISLNK(mode):
+            return os.readlink(name, dir_fd=parent).splitlines()
+        if not stat.S_ISREG(mode):                   # a submodule's folder: only its name is published
+            return []
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)   # unreadable: the test fails
+        with os.fdopen(fd, "rb") as fh:
+            if not stat.S_ISREG(os.fstat(fh.fileno()).st_mode):
+                raise AssertionError("%s changed while it was read" % rel)
+            return _text(fh.read())
+    finally:
+        os.close(parent)
 
 
 def _read_blobs(oids):
@@ -164,12 +189,9 @@ def index_lines():
 def unpushed_commits():
     """The commits a push of HEAD to REMOTE would send: HEAD's history less what REMOTE's branches have (as last
     fetched); all of it when REMOTE has no branch. Another remote's branches never count as sent."""
-    _checkout()
-    if subprocess.run(["git", "-C", ROOT, "rev-parse", "--verify", "-q", "HEAD"], capture_output=True).returncode:
-        return []                    # a branch with no commit yet: nothing to push (a HEAD git cannot read at all
-                                     # stopped _checkout already)
+    _checkout()                      # HEAD must resolve: a branch with no commit, or a HEAD git cannot read, is an
     have = _git("for-each-ref", "--format=%(objectname)", "refs/remotes/%s/" % REMOTE).split()
-    return _git("rev-list", "HEAD", *(["--not"] + have if have else [])).split()
+    return _git("rev-list", "HEAD", *(["--not"] + have if have else [])).split()   # error, never "nothing to push"
 
 
 def unpushed_lines():
@@ -272,6 +294,23 @@ class PublicText(unittest.TestCase):
         found = findings([("a made-up host", r"xyzzy-host")], [], {"docs/xyzzy-host-notes.md": ["clean text"]})
         self.assertEqual(found, ["docs/xyzzy-host-notes.md: a made-up host: (in the file's name)"])
 
+    def test_a_link_to_nothing_where_the_local_list_goes_is_an_error(self):
+        # review round 9: a dangling link at the default path read as "no local list" and every local rule was skipped
+        global LOCAL
+        d = tempfile.mkdtemp(prefix="cortex-guard-list-")
+        self.addCleanup(shutil.rmtree, d, True)
+        saved, saved_env = LOCAL, os.environ.pop("CORTEX_PUBLIC_GUARD", None)
+        try:
+            LOCAL = os.path.join(d, "guard.json")
+            self.assertIsNone(local_rules())                     # no file at all: only the generic checks
+            os.symlink(os.path.join(d, "moved.json"), LOCAL)
+            with self.assertRaises(Exception):
+                local_rules()
+        finally:
+            LOCAL = saved
+            if saved_env is not None:
+                os.environ["CORTEX_PUBLIC_GUARD"] = saved_env
+
     def test_a_git_command_that_fails_is_an_error_not_a_skip(self):
         try:
             _git("not-a-git-command-xyzzy")
@@ -298,9 +337,10 @@ class ScratchRepo(unittest.TestCase):
         global ROOT
         ROOT = self.saved_root
 
-    def git(self, *args, email="t@example.org"):
+    def git(self, *args, email="t@example.org", **env):
         subprocess.run(["git", "-C", self.d, "-c", "user.email=" + email, "-c", "user.name=t",
-                        "-c", "commit.gpgsign=false"] + list(args), check=True, capture_output=True)
+                        "-c", "commit.gpgsign=false"] + list(args), check=True, capture_output=True,
+                       env=dict(os.environ, **env))
 
     def write(self, rel, data):
         path = os.path.join(self.d, rel)
@@ -393,14 +433,46 @@ class ScratchRepo(unittest.TestCase):
                 else:
                     self.fail("a checkout git could not read was read as if it were fine")
 
-    def test_an_unpushed_commits_author_is_checked(self):
-        # review round 8: a push publishes each commit's author and committer too
+    def test_an_unpushed_commits_author_and_committer_are_each_checked(self):
+        # review round 8: a push publishes each commit's author and committer too; round 9: each on its own
         self.commit("base", README__md="base\n")
         self.pushed()
-        self.write("README.md", "clean\n")
-        self.git("add", "-A")
-        self.git("commit", "-q", "-m", "clean", email="someone@xyzzy-host.example")
-        self.assertIn("(commit author)", self.names(findings(self.HOST, [], unpushed_lines())))
+        for n, who in enumerate(("GIT_AUTHOR_EMAIL", "GIT_COMMITTER_EMAIL")):
+            with self.subTest(who=who):
+                self.write("README.md", "clean %d\n" % n)
+                self.git("add", "-A")
+                self.git("commit", "-q", "-m", "clean", **{who: "someone@xyzzy-host.example"})
+                self.assertIn("(commit author)", self.names(findings(self.HOST, [], unpushed_lines())))
+                self.pushed()                            # the next round sees only the next commit
+
+    def test_a_linked_folder_in_the_working_tree_is_never_read_through(self):
+        # review round 9: a tracked folder replaced by a link outside the checkout had its files read (and printed)
+        os.makedirs(os.path.join(self.d, "docs"))
+        self.commit("base", **{"docs/note__txt": "clean\n"})
+        outside = tempfile.mkdtemp(prefix="cortex-guard-outside-")
+        self.addCleanup(shutil.rmtree, outside, True)
+        with open(os.path.join(outside, "note.txt"), "w") as fh:
+            fh.write("on xyzzy-host\n")
+        shutil.rmtree(os.path.join(self.d, "docs"))
+        os.symlink(outside, os.path.join(self.d, "docs"))
+        self.assertEqual([f for f in findings(self.HOST, []) if "note.txt" in f], [])
+
+    def test_a_name_in_another_script_inside_a_binary_file_is_found(self):
+        # review round 9: binary files were read for ASCII runs only, so an accented name of six letters was split
+        self.commit("base", README__md="base\n")
+        self.pushed()
+        self.commit("add it", data__bin="\0r\u00e9seau\0")
+        self.commit("drop it", data__bin=None)
+        self.assertIn("data.bin", self.names(findings([("a made-up word", "r\u00e9seau")], [], unpushed_lines())))
+
+    def test_a_branch_with_no_commit_is_an_error_not_an_empty_push(self):
+        # review round 9: an unresolvable HEAD was read as nothing to push
+        try:
+            unpushed_commits()
+        except AssertionError:
+            pass
+        else:
+            self.fail("a HEAD with no commit was read as nothing to push")
 
     def test_a_symlink_is_read_as_its_own_text_and_what_it_points_to_is_never_opened(self):
         self.commit("base", README__md="base\n")

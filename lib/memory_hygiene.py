@@ -38,8 +38,9 @@ AUDIT_LOG = os.path.expanduser("~/.claude/.cortex_audit.jsonl")
 # Path patterns to extract from memory content: absolute paths under these common top-level folders, taken only as a
 # whole word: one that starts after a space, a quote, a bracket or a separator, and ends before one. Never a folder inside a
 # longer path, a web address or a ~/ or ${HOME}/ path, which would be checked as a path of its own, and never the
-# front of a word that goes on with a character a path here does not take (that would be a path nobody named).
-PATH_REGEX = re.compile(r'''(?<![^\s`"'(\[<{,;:=|*])(/(?:home|app|tmp|local|usr|dev)[/\w.+\-]+)(?![^\s`"')\]>},;:|*!?])''')
+# front of a word that goes on with a character a path here does not take (that would be a path nobody named). The top
+# folder must end where a path part does (not /tmpfiles), and a colon does not start a path (archive:/tmp/x is a name).
+PATH_REGEX = re.compile(r'''(?<![^\s`"'(\[<{,;=|*])(/(?:home|app|tmp|local|usr|dev)(?:/[\w.+\-]*)+)(?![^\s`"')\]>},;:|*!?])''')
 
 # Folders the path check never looks in: container-internal ones, plus every folder the user lists as hygiene_skip_paths
 # in the cortex config (network mounts that may be absent, or folders that must not be read)
@@ -89,16 +90,21 @@ def skip_folders():
     if not isinstance(value, list) or not all(isinstance(v, str) and v.startswith("/") and v == v.strip()
                                               and "\0" not in v for v in value):
         return None, "%s in %s is not a list of absolute folders" % (SKIP_KEY, path)
+    if any(".." in v.split("/") for v in value):     # after a link, '..' is not where normpath puts it (round 9)
+        return None, "%s in %s names a folder through '..': write it without" % (SKIP_KEY, path)
     listed = tuple("/" + os.path.normpath(v).lstrip("/") for v in value)   # normpath keeps "//x"
-    # each also by its real name, the links in its parent resolved: _probe compares real paths (review round 8)
-    real = (_real_parent(f, BUILTIN_SKIP + tuple(o for o in listed if o != f)) for f in listed)
+    # each also by its real name, the links in its parent resolved: _probe compares real paths (review round 8). No
+    # part named like a listed folder is looked at meanwhile: it may be one, by a real name not yet known (round 9)
+    blocked = {_key(os.path.basename(f)) for f in listed}
+    real = (_real_parent(f, BUILTIN_SKIP + tuple(o for o in listed if o != f), blocked) for f in listed)
     return BUILTIN_SKIP + listed + tuple(r for r in real if r), None
 
 
-def _walk(parts, folders, done="/"):
+def _walk(parts, folders, done="/", blocked=()):
     """(the real path of parts below done, None) with every link resolved, looking one part at a time with os.lstat
     and os.readlink and checking the path so far against folders before each look; (None, "inside") when it leads into
-    one of them, (None, "gone") when a part is not there or cannot be looked at, or links loop. done holds no links."""
+    one of them or a part is named in blocked, (None, "gone") when a part is not there or cannot be looked at, or
+    links loop. done holds no links."""
     todo, links = list(parts), 0
     while todo:
         part = todo.pop(0)
@@ -108,7 +114,7 @@ def _walk(parts, folders, done="/"):
             done = os.path.dirname(done)         # done holds no links, so its parent is the real one
             continue
         here = os.path.join(done, part)
-        if _in_folder(here, folders):
+        if _in_folder(here, folders) or _key(part) in blocked:
             return None, "inside"
         try:
             if not stat.S_ISLNK(os.lstat(here).st_mode):
@@ -126,12 +132,13 @@ def _walk(parts, folders, done="/"):
     return done, None
 
 
-def _real_parent(folder, others):
+def _real_parent(folder, others, blocked=()):
     """folder by its real name (the links in its parent resolved), or None when that is how it is written or cannot be
     found out. Only the parent's parts are looked at, never the folder itself (a mount that may hang), and none inside
-    another listed folder. A folder that is itself a link is not followed: list its target too."""
+    another listed folder, nor any named like one (blocked). A folder that is itself a link is not followed: list its
+    target too. None also when the parent leads into another listed folder: that one covers it."""
     parent, name = os.path.split(folder)
-    done, _why = _walk(parent.split("/")[1:], others)
+    done, _why = _walk(parent.split("/")[1:], others, blocked=blocked)
     real = os.path.join(done, name) if done else None
     return real if real and real != folder else None
 
@@ -422,7 +429,7 @@ def phase_llm_dedup(col, memories):
 def phase_path_validation(col, memories, summary=None):
     """Check file paths mentioned in memories and flag broken ones.
 
-    Never looks in a folder skip_folders() names: a '..' cannot reach one (each path is normalised first), nor a symlink
+    Never looks in a folder skip_folders() names: a '..' cannot reach one (as written or after a link), nor a symlink
     (_probe follows links one at a time and stops before one leads in), nor another spelling of its case. Checks nothing
     when that list cannot be read (the reason goes into summary).
     Adds 'stale_path' to tags and 'stale_paths' to metadata for broken paths.
@@ -448,9 +455,10 @@ def phase_path_validation(col, memories, summary=None):
 
         broken = []
         for path in paths:
-            path = os.path.normpath(path)        # so a '..' cannot lead into a skipped folder
-            if _in_folder(path, folders):
+            if _in_folder(os.path.normpath(path), folders):   # a '..' that leads into one as written
                 continue
+            # _probe takes the path as written: a '..' after a link goes where the link leads, not where normpath
+            # would put it (review round 9)
             # Check if the path exists on local filesystem, never through a folder on the list
             if _probe(path, folders) is False:
                 broken.append(path)

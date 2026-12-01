@@ -86,6 +86,34 @@ class DocumentedWriter(unittest.TestCase):
             self.assertEqual(json.load(fh), {"auto_skills": False, "auto_agents": False})
         self.assertEqual(os.stat(target).st_mode & 0o777, 0o640)
 
+    def test_a_writer_waits_for_another_that_holds_the_lock(self):
+        # review round 9: two writers could each read the old config and the second undo the first one's change
+        import fcntl
+        import shlex
+        import subprocess
+        import time
+        d = tempfile.mkdtemp(prefix="cortex-writer-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
+        config = os.path.join(d, "cortex_config.json")
+        with open(config, "w") as fh:
+            json.dump({"auto_skills": False}, fh)
+        home = os.path.join(d, "home")
+        os.makedirs(os.path.join(home, ".claude"))
+        script = self.writer().replace("KEY 'VALUE'", "auto_agents false", 1)
+        with open(config + ".lock", "a") as lock:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)          # another writer, between its read and its replace
+            p = subprocess.Popen(["bash", "-c", script], env=dict(os.environ, CORTEX_CONFIG=config, HOME=home),
+                                 stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            self.addCleanup(lambda: p.poll() is None and p.kill())
+            time.sleep(1.0)
+            self.assertIsNone(p.poll(), "the writer did not wait for the lock")
+            with open(config) as fh:
+                self.assertEqual(json.load(fh), {"auto_skills": False})
+        out, err = p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 0, err)
+        with open(config) as fh:
+            self.assertEqual(json.load(fh), {"auto_skills": False, "auto_agents": False})
+
     def test_a_config_that_is_not_an_object_is_left_alone(self):
         d = tempfile.mkdtemp(prefix="cortex-writer-", dir="/tmp")
         self.addCleanup(shutil.rmtree, d, True)
@@ -226,6 +254,45 @@ class PathCheck(unittest.TestCase):
         self.assertEqual(self.in_mount(), [])
         self.assertEqual((flagged, stale), (0, {}))
 
+    def test_finding_one_folders_real_name_never_looks_inside_another(self):
+        # review round 9: resolving the second entry's parent looked inside the first entry's real location before
+        # that real name was known
+        real = os.path.join(self.tmp, "realroot")
+        os.makedirs(os.path.join(real, "mount", "deep", "archive"))
+        os.symlink(real, os.path.join(self.tmp, "linkroot"))
+        self.mount = os.path.join(real, "mount")
+        entries = [os.path.join(self.tmp, "linkroot", "mount"), os.path.join(real, "mount", "deep", "archive")]
+        for order in (entries, entries[::-1]):
+            with self.subTest(first=os.path.basename(os.path.dirname(order[0]))):
+                self.write_config({"hygiene_skip_paths": order})
+                flagged, stale, _looked, _out = self.check("the table is %s/table.csv" % self.mount)
+                self.assertEqual(self.in_mount(), [])
+                self.assertEqual((flagged, stale), (0, {}))
+
+    def test_a_skip_entry_with_dot_dot_stops_the_check(self):
+        # review round 9: '..' after a link names another folder than normpath reads it as
+        gone = os.path.join(self.tmp, "gone.txt")
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "alias", "..", "mount")]})
+        summary = {}
+        flagged, stale, looked, _out = self.check("%s is gone" % gone, summary=summary)
+        self.assertEqual((flagged, stale, looked), (0, {}, []))
+        self.assertIn("path_check_skipped", summary)
+
+    def test_dot_dot_after_a_link_is_taken_where_the_link_leads(self):
+        # review round 9: '..' was collapsed before the link was followed, so the check looked at the wrong place
+        real = os.path.join(self.tmp, "real")
+        os.makedirs(os.path.join(real, "child"))
+        os.makedirs(os.path.join(real, "mount"))
+        os.symlink(os.path.join(real, "child"), os.path.join(self.tmp, "alias"))
+        self.mount = os.path.join(real, "mount")
+        here = os.path.join(real, "here.txt")
+        open(here, "w").close()
+        self.write_config({"hygiene_skip_paths": [self.mount]})
+        flagged, stale, _looked, _out = self.check("the table is %s/alias/../mount/table.csv" % self.tmp,
+                                                   "and %s/alias/../here.txt" % self.tmp)
+        self.assertEqual(self.in_mount(), [])
+        self.assertEqual((flagged, stale), (0, {}))           # neither is gone where the link leads
+
     def test_a_symlink_outside_the_skipped_folders_is_still_followed(self):
         target = os.path.join(self.tmp, "real")
         os.makedirs(target)
@@ -271,7 +338,9 @@ class PathCheck(unittest.TestCase):
         # middle of a word, are both paths nobody named
         self.write_config({})
         flagged, stale, looked, _out = self.check("the table is %s/a@b/home/table.csv" % self.tmp,
-                                                  "and x+/tmp/not-named-xyzzy.txt")
+                                                  "and x+/tmp/not-named-xyzzy.txt",
+                                                  "and archive:/tmp/not-named-xyzzy.csv",      # review round 9: a
+                                                  "and /tmpfiles-xyzzy/table.csv")             # name, not a path
         self.assertEqual((flagged, stale, looked), (0, {}, []))
 
     def test_a_folder_inside_a_longer_path_is_not_read_as_a_path_of_its_own(self):
