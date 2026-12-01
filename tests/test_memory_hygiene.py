@@ -126,9 +126,9 @@ class DocumentedWriter(unittest.TestCase):
 
 
 class HookActivityLine(unittest.TestCase):
-    """memory_hygiene.sh puts the hygiene's summary on the activity line: the summary is the last thing the hygiene
-    prints, as indented JSON after its log lines (review round 12: the parser read only the last line, so it never
-    read the summary). A copy of the hook runs a stand-in hygiene in a throwaway home."""
+    """memory_hygiene.sh puts the hygiene's summary on the activity line: the hygiene writes the summary to fd 3 alone
+    (--summary-fd=3), so nothing else it prints can be read for it (review round 13; round 12's parser read only the
+    last line). A copy of the hook runs a stand-in hygiene in a throwaway home."""
 
     def run_hook(self, body):
         """(the activity line written, the hook's own output) for a stand-in hygiene whose Python source is body.
@@ -208,8 +208,9 @@ class HookActivityLine(unittest.TestCase):
         # review round 12: a crash (or a JSON-looking line it printed) read as a run with nothing to report, or worse
         for body in ("import json, sys\nprint(json.dumps({'stale_paths_flagged': 99}))\nsys.exit(1)\n",
                      "raise RuntimeError('a stand-in hygiene that fails, for this test')\n",
-                     "import json\nprint(json.dumps({'status': 'error', 'message': 'x'}))\n",
+                     None,                                       # the error summary, where the hook reads it
                      "import json\nprint(json.dumps({'stale_paths_flagged': 99}))\n"):     # exit 0, no summary
+            body = body or self.summary({"status": "error", "message": "x"})
             with self.subTest(body=body.splitlines()[-1][:40]):
                 line, out = self.run_hook(body)
                 self.assertEqual(line, "", out)
