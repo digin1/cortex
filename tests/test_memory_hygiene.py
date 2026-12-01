@@ -268,9 +268,10 @@ class PathCheck(unittest.TestCase):
                 self.assertEqual(self.in_mount(), [])
                 self.assertEqual((flagged, stale), (0, {}))
 
-    def test_a_part_named_like_another_entry_stops_the_check_instead_of_dropping_a_real_name(self):
+    def test_a_part_named_like_another_entry_is_looked_at_once_that_entrys_real_name_is_known(self):
         # review round 10: a parent part named like another entry stopped the real-name search and the entry's real
-        # name was dropped, so the check then looked inside it by that name
+        # name was dropped, so the check then looked inside it by that name. Round 11: the names are found in passes,
+        # so once the other entry's real name is known this one's is found too, and the check runs
         srv = os.path.join(self.tmp, "srv", "projects")
         os.makedirs(os.path.join(srv, "data", "raw"))
         open(os.path.join(srv, "data", "raw", "x.csv"), "w").close()
@@ -282,7 +283,31 @@ class PathCheck(unittest.TestCase):
         summary = {}
         flagged, stale, _looked, _out = self.check("the table is %s/x.csv" % self.mount, summary=summary)
         self.assertEqual(self.in_mount(), [])
+        self.assertNotIn("path_check_skipped", summary)
+
+    def test_two_unrelated_folders_with_a_name_in_common_do_not_stop_the_check(self):
+        # review round 11: listing two folders that merely share a common name (data) switched the check off for good
+        os.makedirs(os.path.join(self.tmp, "mnt", "data"))
+        os.makedirs(os.path.join(self.tmp, "work", "data", "raw"))
+        gone = os.path.join(self.tmp, "gone.txt")
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "mnt", "data"),
+                                                  os.path.join(self.tmp, "work", "data", "raw")]})
+        summary = {}
+        flagged, stale, _looked, _out = self.check("%s is gone" % gone, summary=summary)
+        self.assertNotIn("path_check_skipped", summary)
+        self.assertEqual((flagged, stale), (1, {"m0": gone}))
+
+    def test_two_folders_each_named_inside_the_others_parent_stop_the_check(self):
+        # review round 11: when no pass can find a real name without looking where another listed folder may be, the
+        # folders not to look in are unknown, and the check stops
+        for rel in ("p/bb/aa", "q/aa/bb"):
+            os.makedirs(os.path.join(self.tmp, *rel.split("/")))
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "p", "bb", "aa"),
+                                                  os.path.join(self.tmp, "q", "aa", "bb")]})
+        summary = {}
+        flagged, stale, looked, _out = self.check("%s is gone" % os.path.join(self.tmp, "gone.txt"), summary=summary)
         self.assertIn("path_check_skipped", summary)
+        self.assertEqual((flagged, stale), (0, {}))
 
     def test_a_skip_entry_with_dot_dot_stops_the_check(self):
         # review round 9: '..' after a link names another folder than normpath reads it as

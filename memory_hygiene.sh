@@ -67,6 +67,8 @@ try:
         parts.append(f\"{d['recall_stats_updated']} tracked\")
     if d.get('memories_consolidated', 0) > 0:
         parts.append(f\"-{d['memories_consolidated']} consolidated\")
+    if d.get('path_check_skipped'):
+        parts.append('path check skipped')
     if parts:
         print('hygiene: ' + ', '.join(parts))
     else:

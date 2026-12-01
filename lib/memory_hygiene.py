@@ -93,25 +93,37 @@ def skip_folders():
     if any(".." in v.split("/") for v in value):     # after a link, '..' is not where normpath puts it (round 9)
         return None, "%s in %s names a folder through '..': write it without" % (SKIP_KEY, path)
     listed = tuple("/" + os.path.normpath(v).lstrip("/") for v in value)   # normpath keeps "//x"
-    # each also by its real name, the links in its parent resolved: _probe compares real paths (review round 8). No
-    # part named like a listed folder is looked at meanwhile: it may be one, by a real name not yet known (round 9)
-    blocked = {_key(os.path.basename(f)) for f in listed}
-    real = []
-    for f in listed:
-        alias, why = _real_parent(f, BUILTIN_SKIP + tuple(o for o in listed if o != f), blocked)
-        if why == "blocked":     # its real name cannot be found without looking where a listed folder may be: the
+    # Each also by its real name, the links in its parent resolved: _probe compares real paths (review round 8). No
+    # part named like a listed folder whose real name is not known yet is looked at meanwhile: it may be that folder
+    # (round 9). The names are found in passes: a real name once known goes in as a folder instead of its name being
+    # blocked; an entry whose real name stays unknown (its parent leads into another listed folder, is not there, or
+    # cannot be looked at) keeps its name blocked for good; a pass that finds none stops the check, since the folders
+    # not to look in are then unknown (rounds 10 and 11).
+    real, pending, unsure = [], list(listed), set()
+    while pending:
+        blocked = unsure | {_key(os.path.basename(f)) for f in pending}
+        left = []
+        for f in pending:
+            alias, why = _real_parent(f, BUILTIN_SKIP + tuple(o for o in listed if o != f) + tuple(real), blocked)
+            if why == "blocked":
+                left.append(f)
+            elif why:
+                unsure.add(_key(os.path.basename(f)))
+            elif alias:
+                real.append(alias)
+        if len(left) == len(pending):
             return None, ("%s in %s: the real name of %s cannot be found without looking where a listed folder "
-                          "may be" % (SKIP_KEY, path, f))     # folders not to look in are unknown (review round 10)
-        if alias:
-            real.append(alias)
+                          "may be" % (SKIP_KEY, path, left[0]))
+        pending = left
     return BUILTIN_SKIP + listed + tuple(real), None
 
 
 def _walk(parts, folders, done="/", blocked=()):
     """(the real path of parts below done, None) with every link resolved, looking one part at a time with os.lstat
     and os.readlink and checking the path so far against folders before each look; (None, "inside") when it leads into
-    one of them, (None, "blocked") when a part is named in blocked, (None, "gone") when a part is not there or cannot
-    be looked at, or links loop. done holds no links."""
+    one of them, (None, "blocked") when a part is named in blocked, (None, "gone") when a part is not there or links
+    loop, (None, "unknown") when a part cannot be looked at (no permission, a stale network handle). done holds no
+    links."""
     todo, links = list(parts), 0
     while todo:
         part = todo.pop(0)
@@ -133,8 +145,11 @@ def _walk(parts, folders, done="/", blocked=()):
             if links > MAX_LINKS:
                 return None, "gone"              # a loop: os.path.exists says not there too
             target = os.readlink(here)
+        except (FileNotFoundError, NotADirectoryError):
+            return None, "gone"                  # not there: as os.path.exists
         except (OSError, ValueError):
-            return None, "gone"                  # as os.path.exists: anything it cannot look at is not there
+            return None, "unknown"               # could not be looked at: _probe takes it as not there (as
+                                                 # os.path.exists), skip_folders as a real name it cannot know
         todo = target.split("/") + todo          # an absolute target starts again from the top
         if target.startswith("/"):
             done = "/"
@@ -174,7 +189,7 @@ def _probe(path, folders):
     every look: a symlink that leads into a folder is never followed, wherever it sits. path is absolute, as written
     (a '..' is taken after the links before it)."""
     done, why = _walk(path.split("/")[1:], folders)
-    return True if done else (None if why == "inside" else False)
+    return True if done else (None if why == "inside" else False)        # "gone" and "unknown": not there
 
 
 def get_all_memories(col):
