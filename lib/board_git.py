@@ -1,14 +1,19 @@
 """The board's git calls. Standard library only.
 
 Every call: --no-optional-locks (never takes index.lock, so it can't make a session's commit fail), LC_ALL=C,
-inherited GIT_DIR / GIT_COMMON_DIR / GIT_WORK_TREE / GIT_IMPLICIT_WORK_TREE dropped (discovery starts from the folder
-given), and a 2 s time limit. Callers check board_config.skipped() first: the board never runs git in a skipped
-folder.
+every inherited GIT_* variable dropped but the opt-outs that make git read less (discovery starts from the folder
+given, and no variable points git at another repo, index, object store, config or graft file, or makes it write a
+trace), and a 2 s time limit. Callers check Board._git_reaches_skip (before the checkout is known) and Board._repo_ok
+first, which look at the checkout's own .git and what it leads to. Not covered: a nested checkout or submodule inside
+it whose .git leads into a skip folder (git status looks at each one), paths set in git's config (core.worktree,
+include.path, core.excludesFile), and git's own config files.
 """
 import os
 import re
 import shlex
 import subprocess
+
+import board_config
 
 TIMEOUT = 2.0
 NOT_A_REPO = ("fatal: not a git repository (or any of the parent directories)",
@@ -19,10 +24,15 @@ class GitUnavailable(Exception):
     """Git could not answer: a timeout, a repo it refuses to read, or no git at all."""
 
 
+_KEEP_ENV = ("GIT_CEILING_DIRECTORIES", "GIT_CONFIG_NOSYSTEM", "GIT_ATTR_NOSYSTEM")   # each makes git read less
+
+
 def _git(where, *args):
     env = dict(os.environ, LC_ALL="C")
-    for key in ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE"):
-        env.pop(key, None)
+    # the checkout's own state: no inherited variable points git at another repo, index, object store, config or
+    # graft file, or makes it write a trace anywhere; the opt-outs that make it read less stay
+    for key in [k for k in env if k.startswith("GIT_") and k not in _KEEP_ENV]:
+        env.pop(key)
     try:
         r = subprocess.run(["git", "--no-optional-locks", "-C", where, *args], capture_output=True,
                            timeout=TIMEOUT, env=env)
@@ -52,8 +62,10 @@ def checkout_top(path):
     return os.fsdecode(out)
 
 
-def dirty(top):
-    """Every changed, new or deleted file of the checkout: absolute path -> mtime (-1.0 when deleted)."""
+def dirty(top, cfg=None):
+    """Every changed, new or deleted file of the checkout: absolute path -> mtime (-1.0 when deleted). With the board's
+    config, each file's time is read through its resolved folder: one whose folder now leads into a skip folder (a
+    folder replaced by a link) stops the scan (GitUnavailable), since a file dropped from it would read as clean."""
     r = _git(top, "status", "--porcelain=v1", "-z", "--untracked-files=all")
     if r.returncode != 0:
         raise GitUnavailable(os.fsdecode(r.stderr).strip()[:200])
@@ -71,9 +83,13 @@ def dirty(top):
                 out[os.path.join(top, old)] = -1.0
         path = os.path.join(top, rel)
         try:
-            out[path] = os.lstat(path).st_mtime
+            info = board_config.lstat(path, cfg) if cfg is not None else os.lstat(path)
         except OSError:
             out[path] = -1.0
+            continue
+        if info is None:
+            raise GitUnavailable("a changed file's folder leads into a skip folder")
+        out[path] = info.st_mtime
     return out
 
 

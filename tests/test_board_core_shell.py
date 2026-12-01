@@ -1,5 +1,6 @@
 """The board and shell commands: what a command changed, commits, and the warnings at push and add-all."""
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -351,7 +352,7 @@ class ShellTests(unittest.TestCase):
         class Racing:
             GitUnavailable = board_git.GitUnavailable
 
-            def dirty(self, top):
+            def dirty(self, top, cfg=None):
                 seen = board_git.dirty(top)               # the scan sees a.py clean...
                 write(a, "b2\n")                          # ...then bbbb changes it again
                 edit("post_edit", "bbbb", "a.py")
@@ -409,6 +410,275 @@ class ShellTests(unittest.TestCase):
         if failed:
             event["hook_event_name"] = "PostToolUseFailure"
         return self.board.handle({"v": 1, "op": op, "agent": "claude", "event": event})
+
+    def _seen_lstat(self, fn):
+        """Every path fn hands to os.lstat."""
+        seen, real_lstat = [], os.lstat
+
+        def recording(p, *a, **k):
+            seen.append(os.fspath(p))
+            return real_lstat(p, *a, **k)
+        with mock.patch("os.lstat", side_effect=recording):
+            fn()
+        return seen
+
+    @staticmethod
+    def _at_or_under(paths, *folders):
+        return [p for p in paths if any(p == f or p.startswith(f + "/") for f in folders)]
+
+    def test_a_checkout_that_became_a_link_is_not_swept_under_its_old_name(self):
+        base = os.path.dirname(self.repo)
+        work, backup = os.path.join(base, "work"), os.path.join(base, "backup")
+        os.makedirs(work)
+        os.makedirs(backup)
+        repo = os.path.join(work, "repo")
+        git("init", "-q", repo)
+        self.run_command("aaaa", cwd=repo)
+        self.run_command("aaaa", lambda: write(os.path.join(repo, "x.py"), "x\n"), cwd=repo)   # a claim there
+        os.rename(repo, os.path.join(backup, "repo"))
+        os.symlink(os.path.join(backup, "repo"), repo)                # the checkout is now a link elsewhere
+        meta = os.path.join(backup, "repo", ".git")
+        self.skip = (meta,)
+        self.board.git = NoGit()
+        seen = self._seen_lstat(self.board.sweep)
+        self.assertEqual(self._at_or_under(seen, meta, os.path.join(repo, ".git")), [])
+        self.assertIn("x.py", {c[0] for c in self.claimed("aaaa")})
+
+    def test_a_checkout_that_became_a_link_to_another_repo_keeps_its_claims(self):
+        base = os.path.dirname(self.repo)
+        repo, other = os.path.join(base, "work-repo"), os.path.join(base, "other-repo")
+        for r in (repo, other):
+            git("init", "-q", r)
+        self.run_command("aaaa", cwd=repo)
+        self.run_command("aaaa", lambda: write(os.path.join(repo, "x.py"), "x\n"), cwd=repo)
+        os.rename(repo, repo + "-moved")
+        os.symlink(other, repo)                           # the old key now names a clean, unrelated checkout
+        self.board.sweep()
+        self.assertIn("x.py", {c[0] for c in self.claimed("aaaa")})
+
+    def test_a_checkout_whose_git_dir_moved_into_a_skip_folder_meanwhile_gets_no_git(self):
+        nas = os.path.join(os.path.dirname(self.repo), "nas")
+        os.makedirs(nas)
+        self.skip = (nas,)
+        self.run_command("aaaa")                          # the checkout is looked up, and the answer kept
+        self.shell("pre_shell", "aaaa")
+        os.rename(os.path.join(self.repo, ".git"), os.path.join(nas, "shop.git"))
+        write(os.path.join(self.repo, ".git"), f"gitdir: {os.path.join(nas, 'shop.git')}\n")
+        self.board.git = NoGit()
+        self.shell("post_shell", "aaaa")
+        self.shell("pre_shell", "aaaa")
+
+    def test_a_folder_replaced_by_a_link_into_a_skip_folder_is_never_looked_through(self):
+        nas = os.path.join(os.path.dirname(self.repo), "nas")
+        write(os.path.join(nas, "file"), "on the mount\n")
+        sub = os.path.join(self.repo, "sub")
+        write(os.path.join(sub, "file"), "tracked\n")
+        git("-C", self.repo, "add", "-A")
+        git("-C", self.repo, "commit", "-qm", "sub")
+        self.skip = (nas,)
+        self.run_command("aaaa")
+
+        def replace():
+            os.remove(os.path.join(sub, "file"))
+            os.rmdir(sub)
+            os.symlink(nas, sub)                          # git now lists sub/file as deleted
+        seen = self._seen_lstat(lambda: self.run_command("aaaa", replace))
+        self.assertEqual([p for p in seen if p.startswith(sub + "/")] + self._at_or_under(seen, nas), [])
+
+    def test_git_metadata_files_linked_into_a_skip_folder_stop_git(self):
+        base = os.path.dirname(self.repo)
+        nas = os.path.join(base, "nas")
+        os.makedirs(nas)
+        self.skip = (nas,)
+        for name in ("config", "index", "HEAD", "packed-refs", "refs", os.path.join("info", "exclude"),
+                     os.path.join("objects", "pack")):
+            with self.subTest(file=name):
+                label = "r-" + name.replace("/", "-")
+                repo = os.path.join(base, label)
+                git("init", "-q", repo)
+                write(os.path.join(repo, "a"), "a\n")
+                git("-C", repo, "add", "-A")
+                git("-C", repo, "commit", "-qm", "a")
+                git("-C", repo, "pack-refs", "--all")      # so packed-refs is there
+                f = os.path.join(repo, ".git", name)
+                os.rename(f, os.path.join(nas, label))
+                os.symlink(os.path.join(nas, label), f)
+                self.board.git = NoGit()
+                self.run_command("aaaa", cwd=repo)
+
+    def test_an_empty_git_folder_is_climbed_past_to_the_checkout_git_would_use(self):
+        # git climbs past a .git folder that isn't one (no HEAD; or a HEAD but no objects or refs): so does the check
+        self.skip = (os.path.join(self.repo, ".git"),)
+        self.board.git = NoGit()
+        for name, head in (("empty", None), ("head-only", "ref: refs/heads/main\n")):
+            with self.subTest(case=name):
+                sub = os.path.join(self.repo, name)
+                os.makedirs(os.path.join(sub, ".git"))
+                if head:
+                    write(os.path.join(sub, ".git", "HEAD"), head)
+                self.run_command("aaaa", cwd=sub)
+
+    def test_a_git_folder_with_a_broken_head_is_climbed_past(self):
+        # git judges a .git folder by its HEAD too: an empty one (after a crash) is climbed past, so the next counts
+        sub = os.path.join(self.repo, "sub")
+        git("init", "-q", sub)
+        write(os.path.join(sub, ".git", "HEAD"), "")
+        self.skip = (os.path.join(self.repo, ".git"),)
+        self.board.git = NoGit()
+        self.run_command("aaaa", cwd=sub)
+
+    def test_a_worktrees_own_git_folder_is_judged_by_its_common_folder(self):
+        # a worktree's own folder has no objects of its own: git takes it as a repo all the same, through commondir
+        base = os.path.dirname(self.repo)
+        nas = os.path.join(base, "nas")
+        main, wt, admin = os.path.join(nas, "main"), os.path.join(base, "wt"), os.path.join(base, "wt-admin")
+        git("init", "-q", main)
+        write(os.path.join(main, "a"), "a\n")
+        git("-C", main, "add", "-A")
+        git("-C", main, "commit", "-qm", "a")
+        git("-C", main, "worktree", "add", "-q", wt)
+        shutil.copytree(os.path.join(main, ".git", "worktrees", "wt"), admin)
+        write(os.path.join(admin, "commondir"), os.path.join(main, ".git") + "\n")
+        os.remove(os.path.join(wt, ".git"))
+        os.symlink(admin, os.path.join(wt, ".git"))
+        self.skip = (nas,)
+        self.board.git = NoGit()
+        self.run_command("aaaa", cwd=wt)
+
+    def test_a_relative_pointer_read_through_a_git_link_counts_from_the_checkout(self):
+        # git reads "gitdir: ../x" from the checkout's folder, not from where the pointer file sits
+        base = os.path.dirname(self.repo)
+        meta, proj = os.path.join(base, "meta-rel.git"), os.path.join(base, "rel-proj")
+        git("init", "-q", "--separate-git-dir", meta, proj)
+        pointer = os.path.join(base, "pointers-rel", "deeper", "proj")
+        write(pointer, "gitdir: ../meta-rel.git\n")       # from rel-proj: meta; from deeper: nothing
+        os.remove(os.path.join(proj, ".git"))
+        os.symlink(pointer, os.path.join(proj, ".git"))
+        self.run_command("aaaa", cwd=proj)
+        self.run_command("aaaa", lambda: write(os.path.join(proj, "x.py"), "x\n"), cwd=proj)
+        self.assertIn("x.py", {c[0] for c in self.claimed("aaaa")})
+        self.skip = (meta,)
+        self.board.git = NoGit()
+        self.run_command("aaaa", cwd=proj)
+
+    def test_a_git_link_to_a_pointer_file_is_followed(self):
+        base = os.path.dirname(self.repo)
+        meta, pointers, proj = (os.path.join(base, n) for n in ("meta.git", "pointers", "linked-proj"))
+        git("init", "-q", "--separate-git-dir", meta, proj)
+        os.makedirs(pointers)
+        os.rename(os.path.join(proj, ".git"), os.path.join(pointers, "proj"))   # "gitdir: <meta>"
+        os.symlink(os.path.join(pointers, "proj"), os.path.join(proj, ".git"))
+        self.run_command("aaaa", cwd=proj)
+        self.run_command("aaaa", lambda: write(os.path.join(proj, "x.py"), "x\n"), cwd=proj)
+        self.assertIn("x.py", {c[0] for c in self.claimed("aaaa")})       # tracked, not skipped by mistake
+        self.skip = (meta,)
+        self.board.git = NoGit()
+        self.run_command("aaaa", cwd=proj)                                 # and its target still counts
+
+    def test_a_claim_in_a_folder_replaced_by_a_link_into_a_skip_folder_is_kept(self):
+        nas = os.path.join(os.path.dirname(self.repo), "nas")
+        write(os.path.join(nas, "file"), "on the mount\n")
+        sub = os.path.join(self.repo, "sub")
+        write(os.path.join(sub, "file"), "tracked\n")
+        git("-C", self.repo, "add", "-A")
+        git("-C", self.repo, "commit", "-qm", "sub")
+        self.skip = (nas,)
+        self.run_command("aaaa")
+        self.run_command("aaaa", lambda: write(os.path.join(sub, "file"), "changed\n"))
+        self.assertIn("file", {c[0] for c in self.claimed("aaaa")})
+        os.remove(os.path.join(sub, "file"))
+        os.rmdir(sub)
+        os.symlink(nas, sub)                          # git now lists sub/file as deleted, and sub as a new link
+        self.board.sweep()
+        self.run_command("bbbb")
+        self.assertIn("file", {c[0] for c in self.claimed("aaaa")})
+
+    def test_another_sessions_claim_behind_a_folder_now_linked_into_a_skip_folder_is_never_looked_through(self):
+        nas = os.path.join(os.path.dirname(self.repo), "nas")
+        write(os.path.join(nas, "new.py"), "on the mount\n")
+        sub = os.path.join(self.repo, "sub")
+        write(os.path.join(sub, "new.py"), "untracked\n")
+        self.skip = (nas,)
+        self.edit("post_edit", "bbbb", os.path.join("sub", "new.py"))
+        self.run_command("aaaa")
+
+        def replace():
+            os.remove(os.path.join(sub, "new.py"))
+            os.rmdir(sub)
+            os.symlink(nas, sub)                      # git now lists only the link: bbbb's claim is checked as undone
+        seen = self._seen_lstat(lambda: self.run_command("aaaa", replace))
+        self.assertEqual([p for p in seen if p.startswith(sub + "/")] + self._at_or_under(seen, nas), [])
+        self.assertIn("new.py", {c[0] for c in self.claimed("bbbb")})   # its path is now skipped: not ended unlooked
+
+    def test_borrowed_object_stores_are_followed_to_the_end(self):
+        base = os.path.dirname(self.repo)
+        nas = os.path.join(base, "nas")
+        os.makedirs(os.path.join(nas, "objects"))
+        self.skip = (nas,)
+        ref, two, quoted = (os.path.join(base, n) for n in ("ref", "two-hops", "quoted"))
+        for r in (ref, two, quoted):
+            git("init", "-q", r)
+        write(os.path.join(ref, ".git", "objects", "info", "alternates"), f"{nas}/objects\n")
+        write(os.path.join(two, ".git", "objects", "info", "alternates"), f"{ref}/.git/objects\n")
+        write(os.path.join(quoted, ".git", "objects", "info", "alternates"), f'"{nas}/objects"\n')
+        # a record through a link and "..": older git tidies it (a local store), newer git follows the link first
+        local, dotdot = os.path.join(base, "local"), os.path.join(base, "dotdot-alt")
+        os.makedirs(os.path.join(local, "objects"))
+        os.makedirs(os.path.join(nas, "deep"))
+        os.symlink(os.path.join(nas, "deep"), os.path.join(local, "link"))
+        git("init", "-q", dotdot)
+        write(os.path.join(dotdot, ".git", "objects", "info", "alternates"), f"{local}/link/../objects\n")
+        # a CR before the LF is part of the name for git: "lender\r" leads into the skip folder, "lender" doesn't
+        cr = os.path.join(base, "cr-alt")
+        os.makedirs(os.path.join(base, "cr-lender"))
+        os.symlink(os.path.join(nas, "objects"), os.path.join(base, "cr-lender\r"))
+        git("init", "-q", cr)
+        write(os.path.join(cr, ".git", "objects", "info", "alternates"), os.path.join(base, "cr-lender") + "\r\n")
+        # a borrowed store that holds a skip folder (git reads its objects there)
+        lender, borrower = os.path.join(base, "lender"), os.path.join(base, "borrower")
+        for r in (lender, borrower):
+            git("init", "-q", r)
+        self.skip += (os.path.join(lender, ".git", "objects", "ab"),)    # a fan-out folder: only "holds one" sees it
+        write(os.path.join(borrower, ".git", "objects", "info", "alternates"), f"{lender}/.git/objects\n")
+        self.board.git = NoGit()
+        for folder in (two, quoted, borrower, dotdot, cr):
+            with self.subTest(folder=os.path.basename(folder)):
+                self.run_command("aaaa", cwd=folder)
+        # stores that borrow from each other: the check ends, and git may run (no skip folder on the way)
+        c1, c2 = os.path.join(base, "c1"), os.path.join(base, "c2")
+        for r in (c1, c2):
+            git("init", "-q", r)
+        write(os.path.join(c1, ".git", "objects", "info", "alternates"), f"{c2}/.git/objects\n")
+        write(os.path.join(c2, ".git", "objects", "info", "alternates"), f"{c1}/.git/objects\n")
+        asked = []
+
+        class TopOnly:
+            GitUnavailable = board_git.GitUnavailable
+
+            def checkout_top(self, path):
+                asked.append(path)
+                return ""
+
+            def __getattr__(self, name):
+                raise AssertionError(f"git.{name} was called")
+        self.board.git = TopOnly()
+        self.run_command("aaaa", cwd=c1)
+        self.assertTrue(asked)
+
+    def test_a_git_file_pointer_ending_in_crlf_still_works(self):
+        base = os.path.dirname(self.repo)
+        gd, proj = os.path.join(base, "sep.git"), os.path.join(base, "sep")
+        git("init", "-q", "--separate-git-dir", gd, proj)
+        write(os.path.join(proj, ".git"), f"gitdir: {gd}\r\n")
+        self.run_command("aaaa", cwd=proj)
+        self.run_command("aaaa", lambda: write(os.path.join(proj, "x.py"), "x\n"), cwd=proj)
+        self.assertIn("x.py", {c[0] for c in self.claimed("aaaa")})
+
+    def test_a_skip_folder_spelled_in_another_case_inside_a_checkout_stops_git(self):
+        # on a disk that ignores case, git status in the checkout would walk into it by either spelling
+        self.skip = (os.path.join(self.repo.swapcase(), "mount"),)
+        self.board.git = NoGit()
+        self.run_command("aaaa")
 
     def test_a_metadata_folder_that_is_itself_skipped_is_never_looked_at(self):
         meta = os.path.join(self.repo, ".git")
@@ -643,7 +913,7 @@ class ShellTests(unittest.TestCase):
         class Racing:
             GitUnavailable = board_git.GitUnavailable
 
-            def dirty(self, top):
+            def dirty(self, top, cfg=None):
                 board.git = board_git
                 seen = board_git.dirty(top)               # this scan reads before the change...
                 write(f, "changed by an editor\n", mtime=time.time() - 1000)

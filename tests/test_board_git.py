@@ -142,6 +142,56 @@ class GitHelperTests(unittest.TestCase):
         self.assertEqual(board_git.new_commits(self.repo, old, new, since=0, until=int(time.time()) - 3600), [])
         self.assertEqual(len(board_git.new_commits(self.repo, old, new, since=0, until=int(time.time()) + 1)), 1)
 
+    def test_git_never_inherits_index_or_object_store_overrides(self):
+        passed = {}
+        real_run = subprocess.run
+
+        def run(args, **kwargs):
+            passed.update(kwargs.get("env") or {})
+            return real_run(args, **kwargs)
+        overrides = {"GIT_INDEX_FILE": "/elsewhere/index", "GIT_OBJECT_DIRECTORY": "/elsewhere/objects",
+                     "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/elsewhere/alternates",
+                     "GIT_CONFIG_GLOBAL": "/elsewhere/gitconfig", "GIT_CONFIG_SYSTEM": "/elsewhere/gitconfig",
+                     "GIT_CONFIG_PARAMETERS": "'core.excludesfile'='/elsewhere/exclude'", "GIT_CONFIG_COUNT": "1",
+                     "GIT_CONFIG_KEY_0": "core.excludesFile", "GIT_CONFIG_VALUE_0": "/elsewhere/exclude",
+                     "GIT_TRACE": "/elsewhere/trace", "GIT_TRACE2_EVENT": "/elsewhere/t2",
+                     "GIT_GRAFT_FILE": "/elsewhere/grafts"}
+        opt_out = {"GIT_CONFIG_NOSYSTEM": "1"}                  # makes git read less: kept
+        with mock.patch.dict(os.environ, dict(overrides, **opt_out)), \
+                mock.patch.object(board_git.subprocess, "run", side_effect=run):
+            board_git.head(self.repo)
+        self.assertEqual(set(overrides) & set(passed), set())
+        self.assertEqual(passed.get("GIT_CONFIG_NOSYSTEM"), "1")
+
+    def test_a_folder_turned_into_a_link_mid_scan_is_not_looked_through(self):
+        # each changed file's folder is checked when that file is looked at, not once for the scan
+        sys.path.insert(0, os.path.join(ROOT, "lib"))
+        import board_config
+        nas = os.path.join(self.tmp.name, "nas")
+        os.makedirs(nas)
+        sub = os.path.join(self.repo, "sub")
+        for name in ("a", "b"):
+            write(os.path.join(sub, name), name + "\n")
+        git("-C", self.repo, "add", "-A")
+        git("-C", self.repo, "commit", "-q", "-m", "sub")
+        for name in ("a", "b"):
+            write(os.path.join(sub, name), name + " changed\n")
+        cfg = board_config.BoardConfig(skip_paths=(nas,))
+        seen, real_lstat = [], os.lstat
+
+        def lstat(p, *a, **k):
+            p = os.fspath(p)
+            seen.append(p)
+            got = real_lstat(p, *a, **k)
+            if p == os.path.join(sub, "a"):           # after the first file: sub becomes a link into the skip folder
+                os.rename(sub, sub + "-old")
+                os.symlink(nas, sub)
+            return got
+        with mock.patch("os.lstat", side_effect=lstat), self.assertRaises(board_git.GitUnavailable):
+            board_git.dirty(self.repo, cfg)
+        self.assertNotIn(os.path.join(sub, "b"), seen)
+        self.assertEqual([p for p in seen if p == nas or p.startswith(nas + "/")], [])
+
     def test_inherited_git_variables_are_ignored(self):
         other = os.path.join(self.tmp.name, "other")
         git("init", "-q", other)

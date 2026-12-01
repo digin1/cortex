@@ -1,4 +1,5 @@
 """The board's config and store (lib/board_config.py, lib/board_store.py): live sessions, claims, codes, notes."""
+import errno
 import json
 import os
 import stat
@@ -6,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+import warnings
 from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -17,7 +19,9 @@ import board_store  # noqa: E402
 NOW = 1_800_000_000.0
 
 
-class ConfigTests(unittest.TestCase):
+class SkipFolderHelpers:
+    """Shared by the config tests (no tests of its own, so a class using it runs only its own)."""
+
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -27,6 +31,45 @@ class ConfigTests(unittest.TestCase):
         with open(path, "w") as f:
             f.write(data if isinstance(data, str) else json.dumps(data))
         return board_config.load(path)
+
+    def _looks(self, inside, fn):
+        """The looks (os.lstat calls) fn makes at or under the folder inside."""
+        seen, real_lstat = [], os.lstat
+
+        def recording(p, *a, **k):
+            seen.append(os.fspath(p))
+            return real_lstat(p, *a, **k)
+        with mock.patch("os.lstat", side_effect=recording):
+            fn()
+        return [p for p in seen if p == inside or p.startswith(inside + "/")]
+
+
+    def _failing_lstat(self, bad, error=errno.EIO):
+        """os.lstat that fails with error on the path bad (a hung or refusing mount), and works elsewhere."""
+        real_lstat = os.lstat
+
+        def lstat(p, *a, **k):
+            if os.fspath(p) == bad:
+                raise OSError(error, os.strerror(error), os.fspath(p))
+            return real_lstat(p, *a, **k)
+        return mock.patch("os.lstat", side_effect=lstat)
+
+
+    def _link_tree(self):
+        """t/mnt/m (the mount) with s inside, and three links to t/mnt from paths of different lengths."""
+        t = self.tmp.name
+        mount = os.path.join(t, "mnt", "m")
+        os.makedirs(os.path.join(mount, "s"))
+        for d in (("h", "u"), ("safe", "long", "prefix")):
+            os.makedirs(os.path.join(t, *d))
+        links = [os.path.join(t, "h", "u", "l"), os.path.join(t, "h", "l"), os.path.join(t, "safe", "long", "prefix", "a")]
+        for link in links:
+            os.symlink(os.path.join(t, "mnt"), link)
+        return mount, [os.path.join(link, "m") for link in links]
+
+
+
+class ConfigTests(SkipFolderHelpers, unittest.TestCase):
 
     def test_bad_config_values_mean_defaults(self):
         cfg = self._load({"board_mode": "not-a-real-mode", "board_live_minutes": -3, "board_enabled": "yes",
@@ -52,7 +95,7 @@ class ConfigTests(unittest.TestCase):
         self.assertFalse(board_config.skipped(skip + "-other/a", cfg))
 
 
-class ConfigSafetyTests(ConfigTests):
+class ConfigSafetyTests(SkipFolderHelpers, unittest.TestCase):
     def test_a_fifo_config_is_not_waited_on_and_skips_everything(self):
         path = os.path.join(self.tmp.name, "fifo.json")
         os.mkfifo(path)
@@ -89,17 +132,6 @@ class ConfigSafetyTests(ConfigTests):
             self.assertTrue(board_config.skipped(os.path.join(skip, "deep", "x.txt"), cfg))
             self.assertFalse(board_config.ignored(os.path.join(skip, "deep", "x.txt"), cfg))
         self.assertEqual([p for p in seen if p == skip or p.startswith(skip + "/")], [])
-
-    def _looks(self, inside, fn):
-        """The looks (os.lstat calls) fn makes at or under the folder inside."""
-        seen, real_lstat = [], os.lstat
-
-        def recording(p, *a, **k):
-            seen.append(os.fspath(p))
-            return real_lstat(p, *a, **k)
-        with mock.patch("os.lstat", side_effect=recording):
-            fn()
-        return [p for p in seen if p == inside or p.startswith(inside + "/")]
 
     def test_a_link_into_a_skip_folder_is_never_followed_inside_it(self):
         skip = os.path.join(self.tmp.name, "mount")
@@ -156,6 +188,136 @@ class ConfigSafetyTests(ConfigTests):
         with mock.patch.dict(os.environ, {"CORTEX_CONFIG": none}):
             self.assertTrue(board_config.load().skip_all)                 # named on purpose, and not there
 
+    def test_a_skip_folder_whose_real_name_cannot_be_found_turns_all_looking_off(self):
+        # as the hygiene does: the folder would be known only as written, and once the part answered again a path
+        # through its real name would be looked inside
+        real, safe = os.path.join(self.tmp.name, "real"), os.path.join(self.tmp.name, "safe")
+        os.makedirs(os.path.join(real, "mount"))
+        os.makedirs(safe)
+        os.symlink(real, os.path.join(safe, "alias"))
+        path = os.path.join(self.tmp.name, "eio.json")
+        with open(path, "w") as f:
+            json.dump({"hygiene_skip_paths": [os.path.join(safe, "alias", "mount")]}, f)
+        for error in (errno.EIO, errno.ESTALE, errno.EACCES):
+            with self.subTest(error=errno.errorcode[error]), self._failing_lstat(os.path.join(safe, "alias"), error):
+                self.assertTrue(board_config.load(path).skip_all)
+        self.assertFalse(board_config.load(path).skip_all)        # answering again: back to normal
+
+    def test_a_skip_folders_real_name_that_can_only_be_guessed_turns_all_looking_off(self):
+        # as the hygiene does: each of these leaves where the entry really is unknown, and the board must not guess
+        t = self.tmp.name
+        listed = os.path.join(t, "NAS")
+        os.symlink(os.path.join("NAS", "..", "real"), os.path.join(t, "dotdot"))    # a ".." after a listed folder
+        os.symlink(os.path.join("nas", "real"), os.path.join(t, "folded"))          # meets it only by case
+        os.symlink(os.path.join(t, "not-mounted"), os.path.join(t, "dangling"))     # its target is not there
+        for link in ("dotdot", "folded", "dangling"):
+            with self.subTest(link=link):
+                cfg = self._load({"board_skip_paths": [listed, os.path.join(t, link, "x")]})
+                self.assertTrue(cfg.skip_all)
+
+    def test_a_link_that_vanishes_between_two_looks_turns_all_looking_off(self):
+        t = self.tmp.name
+        os.makedirs(os.path.join(t, "real"))
+        link = os.path.join(t, "flaky")
+        os.symlink(os.path.join(t, "real"), link)
+        real_readlink = os.readlink
+
+        def readlink(p, *a, **k):
+            if os.fspath(p) == link:
+                raise FileNotFoundError(errno.ENOENT, "gone", os.fspath(p))
+            return real_readlink(p, *a, **k)
+        with mock.patch("os.readlink", side_effect=readlink):
+            self.assertTrue(self._load({"board_skip_paths": [os.path.join(link, "x")]}).skip_all)
+
+    def test_skip_folders_named_through_links_are_found_in_passes(self):
+        # a part named like a listed folder whose real name is not known yet is never looked at (it may be that very
+        # folder), as the hygiene does; a later pass finds it once the other entry's real name is known
+        mount, through_links = self._link_tree()
+        for through_link in through_links:
+            for entries in ([os.path.join(mount, "s"), through_link], [through_link, os.path.join(mount, "s")]):
+                with self.subTest(entries=entries):
+                    got = []
+                    self.assertEqual(self._looks(mount, lambda: got.append(
+                        self._load({"board_skip_paths": entries}))), [])
+                    self.assertFalse(got[0].skip_all)
+                    self.assertIn(mount, got[0].skip_paths)
+
+    def test_two_unrelated_folders_that_share_a_name_are_both_found(self):
+        t = self.tmp.name
+        os.makedirs(os.path.join(t, "x"))
+        os.makedirs(os.path.join(t, "m", "y"))
+        self.assertFalse(self._load({"board_skip_paths": [os.path.join(t, "x", "m"), os.path.join(t, "m", "y")]}).skip_all)
+
+    def test_a_skip_folder_written_with_a_double_slash_is_the_same_folder(self):
+        nas = os.path.join(self.tmp.name, "nas")
+        os.makedirs(os.path.join(nas, "child"))
+        got = []
+        self.assertEqual(self._looks(nas, lambda: got.append(
+            self._load({"board_skip_paths": [os.path.join(nas, "child"), "/" + nas]}))), [])
+        self.assertFalse(got[0].skip_all)
+        self.assertTrue(board_config.skipped(os.path.join(nas, "a"), got[0]))
+
+    def test_a_skip_folder_with_spaces_around_it_skips_everything(self):
+        for key in board_config.SKIP_KEYS:
+            for entry in ("/nas ", "/nas\n", "/nas\t"):
+                with self.subTest(key=key, entry=entry):
+                    self.assertTrue(self._load({key: [entry]}).skip_all)
+
+    def test_the_root_listed_is_itself_skipped(self):
+        cfg = self._load({"board_skip_paths": ["/"]})
+        for p in ("/", "/.", "//"):
+            with self.subTest(p=p):
+                self.assertTrue(board_config.skipped(p, cfg))
+
+    def test_a_path_through_a_link_that_changes_while_read_counts_as_skipped(self):
+        t = self.tmp.name
+        os.makedirs(os.path.join(t, "real", "repo"))
+        link = os.path.join(t, "flaky")
+        os.symlink(os.path.join(t, "real"), link)
+        cfg = self._load({})
+        real_readlink = os.readlink
+
+        def readlink(p, *a, **k):
+            if os.fspath(p) == link:
+                raise FileNotFoundError(errno.ENOENT, "gone", os.fspath(p))
+            return real_readlink(p, *a, **k)
+        with mock.patch("os.readlink", side_effect=readlink):
+            self.assertTrue(board_config.resolve(os.path.join(link, "repo", "a.py"), cfg)[1])
+
+    def test_why_no_folder_is_looked_in_is_recorded(self):
+        self.assertEqual(self._load({"board_skip_paths": ["/nas"]}).skip_why, "")
+        self.assertIn("board_skip_paths", self._load({"board_skip_paths": "nope"}).skip_why)
+        self.assertIn("could not be read", self._load("{ unreadable").skip_why)
+        t = self.tmp.name
+        os.symlink(os.path.join(t, "not-mounted"), os.path.join(t, "dangling"))
+        entry = os.path.join(t, "dangling", "x")
+        self.assertIn(entry, self._load({"board_skip_paths": [entry]}).skip_why)
+
+    def test_a_path_with_a_part_that_cannot_be_looked_at_counts_as_skipped(self):
+        cfg = self._load({})
+        bad = os.path.join(self.tmp.name, "hung")
+        with self._failing_lstat(bad):
+            self.assertTrue(board_config.resolve(os.path.join(bad, "repo", "a.py"), cfg)[1])
+            self.assertTrue(board_config.skipped(os.path.join(bad, "repo"), cfg))
+
+    def test_links_that_go_round_are_never_taken_as_resolved(self):
+        a, b = os.path.join(self.tmp.name, "loop-a"), os.path.join(self.tmp.name, "loop-b")
+        os.symlink(b, a)
+        os.symlink(a, b)
+        self.assertTrue(board_config.resolve(os.path.join(a, "x.py"), self._load({}))[1])
+        self.assertTrue(self._load({"board_skip_paths": [os.path.join(a, "mount")]}).skip_all)
+
+    def test_a_skip_folder_spelled_another_way_is_still_never_looked_inside(self):
+        # a disk that ignores case (or the two ways of writing an accented letter) reaches it by either spelling:
+        # compared folded, as the hygiene compares, so the board skips more, never less
+        for written, used in (("NAS", "nas"), ("café", "café")):
+            with self.subTest(written=written):
+                skip = os.path.join(self.tmp.name, written)
+                cfg = self._load({"board_skip_paths": [skip]})
+                other = os.path.join(self.tmp.name, used)
+                self.assertEqual(self._looks(other, lambda: self.assertTrue(
+                    board_config.skipped(os.path.join(other, "deep", "a.txt"), cfg))), [])
+
     def test_a_parent_step_in_a_skip_entry_skips_everything(self):
         # "/safe/link/../mount" is not "/safe/mount" when link leads elsewhere: the folder meant can't be told
         self.assertTrue(self._load({"board_skip_paths": ["/a/link/../mount"]}).skip_all)
@@ -164,6 +326,61 @@ class ConfigSafetyTests(ConfigTests):
 
     def test_a_nul_in_a_skip_entry_skips_everything(self):
         self.assertTrue(self._load({"hygiene_skip_paths": ["/a\u0000b"]}).skip_all)
+
+
+class SameSkipListAsTheHygieneTests(SkipFolderHelpers, unittest.TestCase):
+    """The board and the memory hygiene read one skip list: where one stops, so does the other; the board skips
+    every folder the hygiene finds; and neither looks inside the stand-in mount on the way."""
+
+    def test_one_skip_list_two_readers(self):
+        with warnings.catch_warnings():                 # its import silences warnings for the whole run otherwise
+            import memory_hygiene
+        t = self.tmp.name
+        os.makedirs(os.path.join(t, "here"))
+        mount, through_links = self._link_tree()
+        os.makedirs(os.path.join(t, "real", "mount"))
+        os.makedirs(os.path.join(t, "safe2"))
+        os.symlink(os.path.join(t, "real"), os.path.join(t, "safe2", "alias"))
+        os.symlink(os.path.join("NAS", "..", "real"), os.path.join(t, "dotdot"))
+        os.symlink(os.path.join("nas", "real"), os.path.join(t, "folded"))
+        os.symlink(os.path.join(t, "not-mounted"), os.path.join(t, "dangling"))
+        os.symlink(os.path.join(t, "loop-b"), os.path.join(t, "loop-a"))
+        os.symlink(os.path.join(t, "loop-a"), os.path.join(t, "loop-b"))
+        cases = {
+            "a plain folder": [os.path.join(t, "plain")],
+            "a folder through a linked parent": [os.path.join(t, "safe2", "alias", "mount")],
+            "a '..' after a listed folder": [os.path.join(t, "NAS"), os.path.join(t, "dotdot", "x")],
+            "met only by case": [os.path.join(t, "NAS"), os.path.join(t, "folded", "x")],
+            "a link to nothing": [os.path.join(t, "dangling", "x")],
+            "links that go round": [os.path.join(t, "loop-a", "x")],
+            "an entry with '..'": [os.path.join(t, "a", "..", "b")],
+            "spaces around an entry": [os.path.join(t, "plain") + " "],
+            "a real-path entry inside a longer link entry's target": [os.path.join(mount, "s"), through_links[2]],
+            "a missing part after a link": [os.path.join(t, "h", "l", "not-there", "x")],
+            "its own name, under a parent that is not there": [os.path.join(t, "gone", "data", "data")],
+            "names crossing, under parents that are not there": [os.path.join(t, "gone1", "b", "a"),
+                                                                  os.path.join(t, "gone2", "a", "b")],
+            "met only by case, under a parent that is not there": [os.path.join(t, "gone", "A"),
+                                                                    os.path.join(t, "gone", "a", "b")],
+            "its own name, under a parent that is there": [os.path.join(t, "here", "here")],
+        }
+        path = os.path.join(t, "shared.json")
+        for name, entries in cases.items():
+            with self.subTest(case=name):
+                with open(path, "w") as f:
+                    json.dump({"hygiene_skip_paths": entries}, f)
+                got = []
+                self.assertEqual(self._looks(mount, lambda: got.append(board_config.load(path))), [])
+                hygiene = []
+                with mock.patch.dict(os.environ, {"CORTEX_CONFIG": path}):
+                    self.assertEqual(self._looks(mount, lambda: hygiene.append(memory_hygiene.skip_folders())), [])
+                (folders, why), cfg = hygiene[0], got[0]
+                self.assertEqual(cfg.skip_all, folders is None, f"board: {cfg.skip_why!r}; hygiene: {why!r}")
+                if folders is not None:
+                    keys = {board_config._key(os.path.normpath(p)) for p in cfg.skip_paths}
+                    missing = [f for f in folders if f not in ("/app", "/dev")
+                               and board_config._key(os.path.normpath(f)) not in keys]
+                    self.assertEqual(missing, [])
 
 
 class StoreTests(unittest.TestCase):

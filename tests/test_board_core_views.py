@@ -31,7 +31,7 @@ class FakeGit:
     def ignored_by_git(self, top, path):
         return False
 
-    def dirty(self, top):
+    def dirty(self, top, cfg=None):
         return {p: 1.0 for p in self.dirty_files.get(top, ())}
 
 
@@ -63,6 +63,18 @@ class ViewTests(unittest.TestCase):
 
     def claim(self, sid, cwd, path):
         return self.ev("post_edit", sid, cwd, path)
+
+    def test_the_board_says_why_it_looks_in_no_folder(self):
+        why = "the cortex config /x.json could not be read"
+        board = board_core.Board(self.store, load_config=lambda: board_config.BoardConfig(skip_all=True, skip_why=why),
+                                 git=self.git, clock=self.clock)
+        ctx = board.handle({"v": 1, "op": "show", "scope": "repo", "cwd": self.shop})["context"]
+        self.assertIn("no folder is looked in", ctx)
+        self.assertIn(why, ctx)
+        self.assertNotIn("not in a git repo", ctx)
+        everyone = board.handle({"v": 1, "op": "show", "scope": "all"})["context"]    # the view the repo one points to
+        self.assertIn(why, everyone)
+        self.assertNotIn("no folder is looked in", self.board.handle({"v": 1, "op": "show", "scope": "all"})["context"])
 
     def test_first_prompt_lists_others_here_and_nothing_when_alone(self):
         self.assertNotIn("other live", self.ev("prompt", "aaaa", self.shop).get("context", ""))

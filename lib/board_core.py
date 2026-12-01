@@ -107,8 +107,9 @@ class Board:
     @staticmethod
     def _holds_skip(top, cfg):
         """A checkout with a skip folder inside it: git status there would walk into that folder, so the board runs
-        no git there at all."""
-        return any(s.startswith(top.rstrip("/") + "/") for s in cfg.skip_paths)
+        no git there at all. Compared folded, as the skip folders are (a disk that ignores case)."""
+        prefix = board_config._key(top).rstrip("/") + "/"
+        return any(board_config._key(s).startswith(prefix) for s in cfg.skip_paths)
 
     @staticmethod
     def _pointer(path):
@@ -120,13 +121,22 @@ class Board:
             data = fh.read(4097)
         if len(data) > 4096:
             raise ValueError("too long for a pointer")
-        return os.fsdecode(data).strip()
+        return os.fsdecode(data)
 
     def _git_reaches_skip(self, folder, cfg):
-        """Would git, run in this folder, read inside a skip folder? Its checkout holding one, or its metadata in one:
-        a .git that is a link or a "gitdir:" file leading there, a worktree's common folder there or holding one, or
-        an object store it borrows (objects/info/alternates) there. Checked before any git runs, by the folder's
-        nearest .git, and never by looking inside a skip folder; anything unreadable counts as yes."""
+        """Would git, run in this folder, read inside a skip folder? Checked before any git runs, at the .git git
+        itself would use, and never by looking inside a skip folder; anything unreadable counts as yes. Covered:
+          - the checkout holding a skip folder;
+          - .git as a link, a "gitdir:" file or a folder leading into one (a .git folder git would not take as a
+            repo is climbed past, as git climbs past it, and the next one up counts);
+          - a worktree's common folder in one or holding one;
+          - the files git opens on the way in: HEAD, config, config.worktree, index, packed-refs, refs, info/exclude
+            and objects/pack;
+          - object stores borrowed through objects/info/alternates, followed store to store as git follows them,
+            each spelling checked (a quoted record counts as yes).
+        Not followed: links deeper inside (one ref file, one object fan-out folder), nested checkouts or submodules
+        inside the checkout (git status looks at each one), paths named in git's config (core.worktree,
+        include.path, core.excludesFile), and git's own config files."""
         d = folder
         while True:
             marker = os.path.join(d, ".git")
@@ -134,45 +144,106 @@ class Board:
                 return True                      # the metadata folder is itself a skip folder: never looked at
             try:
                 mode = os.lstat(marker).st_mode
-                break
             except (FileNotFoundError, NotADirectoryError):
-                if d in ("/", ""):
-                    return False                 # no repo above: git finds none either
-                d = os.path.dirname(d)
+                mode = None
             except OSError:
                 return True
-        if self._holds_skip(d, cfg):
-            return True
-        try:
-            if stat.S_ISLNK(mode):
-                gitdir, inside = board_config.resolve(marker, cfg)
-            elif stat.S_ISREG(mode):
-                text = self._pointer(marker)
-                if not text.startswith("gitdir:"):
-                    return True
-                gitdir, inside = board_config.resolve(os.path.join(d, text[7:].strip()), cfg)
-            elif stat.S_ISDIR(mode):
-                gitdir, inside = marker, False
-            else:
-                return True
-            if inside or self._holds_skip(gitdir, cfg):
-                return True
-            common = gitdir
-            text = self._read_pointer(os.path.join(gitdir, "commondir"), cfg)
-            if text:                             # a worktree: its shared folder
-                common, inside = board_config.resolve(os.path.join(gitdir, text), cfg)
-                if inside or self._holds_skip(common, cfg):
-                    return True
-            objects = os.path.join(common, "objects")
-            for line in (self._read_pointer(os.path.join(objects, "info", "alternates"), cfg) or "").splitlines():
-                line = line.strip()
-                if line and not line.startswith("#"):
-                    store, inside = board_config.resolve(os.path.join(objects, line), cfg)
-                    if inside or self._holds_skip(store, cfg):
+            if mode is not None:
+                try:
+                    where = marker
+                    if stat.S_ISLNK(mode):       # git reads what the link leads to (a pointer's path still from d)
+                        where, inside = board_config.resolve(marker, cfg)
+                        if inside:
+                            return True
+                        mode = os.lstat(where).st_mode
+                    if stat.S_ISREG(mode):
+                        text = self._pointer(where).rstrip("\r\n")         # as git reads it: only the line end goes
+                        if not text.startswith("gitdir: ") or len(text) == 8:
+                            return True
+                        gitdir, inside = board_config.resolve(os.path.join(d, text[8:]), cfg)
+                        return self._holds_skip(d, cfg) or inside or self._gitdir_reaches_skip(gitdir, cfg)
+                    if not stat.S_ISDIR(mode):
                         return True
-            return False
-        except (OSError, ValueError):
+                    state = self._gitdir_state(where, cfg)
+                    if state == "skip":
+                        return True
+                    if state == "repo":
+                        return self._holds_skip(d, cfg) or self._gitdir_reaches_skip(where, cfg)
+                    # an empty or broken .git folder: git climbs past it
+                except (OSError, ValueError):
+                    return True
+            if d in ("/", ""):
+                return False                     # no repo above: git finds none either
+            d = os.path.dirname(d)
+
+    def _gitdir_state(self, path, cfg):
+        """As git's is_git_directory judges a .git folder: "skip" when what it looks at leads into a skip folder;
+        "repo" when HEAD is a valid ref (a link whose text starts "refs/", "ref: refs/...", or an object id) and
+        objects and refs (in the common folder, for a worktree's own folder) can be searched; "" otherwise, and git
+        climbs past it."""
+        head = os.path.join(path, "HEAD")
+        if board_config.skipped(head, cfg):
+            return "skip"
+        try:
+            mode = os.lstat(head).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            return ""
+        if stat.S_ISLNK(mode):                   # git reads the link's text, never what it leads to
+            if not os.readlink(head).startswith("refs/"):
+                return ""
+        else:
+            text = self._pointer(head)[:255]     # git reads at most 255 bytes
+            ref = text[4:].lstrip() if text.startswith("ref:") else ""
+            if not ref.startswith("refs/") and not re.match(r"[0-9a-fA-F]{40}", text):
+                return ""
+        common = path
+        pointer = self._read_pointer(os.path.join(path, "commondir"), cfg).rstrip("\r\n")
+        if pointer:                              # a worktree's own folder: git looks in its common folder
+            common, inside = board_config.resolve(os.path.join(path, pointer), cfg)
+            if inside:
+                return "skip"
+        for name in ("objects", "refs"):
+            p = os.path.join(common, name)
+            if board_config.skipped(p, cfg):
+                return "skip"
+            if not os.access(p, os.X_OK):        # as git's access(X_OK): follows links (checked just above)
+                return ""
+        return "repo"
+
+    def _gitdir_reaches_skip(self, gitdir, cfg):
+        if self._holds_skip(gitdir, cfg):
             return True
+        common = gitdir
+        text = self._read_pointer(os.path.join(gitdir, "commondir"), cfg).rstrip("\r\n")
+        if text:                                 # a worktree: its shared folder
+            common, inside = board_config.resolve(os.path.join(gitdir, text), cfg)
+            if inside or self._holds_skip(common, cfg):
+                return True
+        # the files git opens on the way in: a worktree's own HEAD, config and index; the shared config, refs,
+        # packed refs and info/exclude
+        for f in (os.path.join(gitdir, "HEAD"), os.path.join(gitdir, "config.worktree"), os.path.join(gitdir, "index"),
+                  os.path.join(common, "config"), os.path.join(common, "packed-refs"), os.path.join(common, "refs"),
+                  os.path.join(common, "info", "exclude")):
+            if board_config.skipped(f, cfg):
+                return True
+        # object stores, followed as git follows them: each store's own alternates too, and its packs
+        pending, seen = [os.path.join(common, "objects")], set()
+        while pending:
+            objects, inside = board_config.resolve(pending.pop(), cfg)
+            if inside or self._holds_skip(objects, cfg) or board_config.skipped(os.path.join(objects, "pack"), cfg):
+                return True
+            if objects in seen:
+                continue                         # stores that borrow from each other: each looked at once
+            seen.add(objects)
+            for line in self._read_pointer(os.path.join(objects, "info", "alternates"), cfg).split("\n"):
+                if not line or line.startswith("#"):
+                    continue                     # (a CR before the LF stays: git keeps it as part of the name)
+                if line.startswith('"'):
+                    return True                  # a quoted (escaped) path: where it leads isn't read here
+                joined = os.path.join(objects, line)
+                # older git tidies the path first, newer git follows its links first: both spellings count
+                pending += [joined, os.path.normpath(joined)]
+        return False
 
     def _read_pointer(self, path, cfg):
         """A pointer file's text, "" when there is none. Where it leads is checked first (it may be a link): a file
@@ -186,9 +257,12 @@ class Board:
             return ""
 
     def _repo_ok(self, top, cfg):
-        """The board may run git in this checkout: not in, holding, or keeping its metadata in a skip folder."""
-        return bool(top) and not board_config.skipped(top, cfg) and not self._holds_skip(top, cfg) \
-            and not self._git_reaches_skip(top, cfg)
+        """The board may run git in this checkout: not in, holding, or keeping its metadata in a skip folder, and
+        its key still names it (a checkout since replaced by a link is not that checkout: real == top)."""
+        if not top:
+            return False
+        real, inside = board_config.resolve(top, cfg)
+        return not inside and real == top and not self._holds_skip(real, cfg) and not self._git_reaches_skip(real, cfg)
 
     def _top(self, path, cfg):
         return self._top_dir(os.path.dirname(path), cfg)
@@ -342,15 +416,17 @@ class Board:
             return "" if self._git_reaches_skip(real, cfg) else self.git.checkout_top(real)
         # keyed by the skip list too: a skip folder added since the lookup counts at once
         top = self._cached_top((real, cfg.skip_paths), find, stale_ok)
-        return "" if top and self._holds_skip(top, cfg) else top
+        return top if top and self._repo_ok(top, cfg) else ""      # looked at again: .git may have moved since
 
     @staticmethod
-    def _deleted_at(path):
-        """When a deleted file went: its nearest existing folder's time (a deletion changes it), or -inf."""
+    def _deleted_at(path, cfg):
+        """When a deleted file went: its nearest existing folder's time (a deletion changes it), or -inf. Never
+        through a link into a skip folder."""
         d = os.path.dirname(path)
         while d and d != "/":
             try:
-                return os.lstat(d).st_mtime
+                info = board_config.lstat(d, cfg)
+                return info.st_mtime if info is not None else float("-inf")
             except OSError:
                 d = os.path.dirname(d)
         return float("-inf")
@@ -367,9 +443,15 @@ class Board:
         ignores): from now on a commit or a revert ends it."""
         self.store.set_claim_repo([c["id"] for c in claims if not c.get("repo") and c["path"] in dirty], top)
 
+    def _end_clean_claims(self, claims, dirty, cfg, now):
+        """End the claims git no longer lists as changed, unless a change refreshed them meanwhile, or their path is
+        now in a skip folder (a folder replaced by a link: git lists only the link, and the file was not looked at)."""
+        self.store.end_unchanged_claims([c for c in claims if c["path"] not in dirty
+                                         and not board_config.skipped(c["path"], cfg)], now)
+
     def _others_dirty_claims(self, session, top, cfg, now):
         try:
-            dirty = self.git.dirty(top)
+            dirty = self.git.dirty(top, cfg)
         except self.git.GitUnavailable:
             return []
         claims = self._claims_in(top, cfg, now)
@@ -385,7 +467,7 @@ class Board:
         state = self.store.repo_state(top)
         if state is None:                                # the first look at this repo
             try:
-                state = {"dirty": self.git.dirty(top), "head": self.git.head(top)}
+                state = {"dirty": self.git.dirty(top, cfg), "head": self.git.head(top)}
             except self.git.GitUnavailable:
                 state = None
             else:
@@ -467,7 +549,7 @@ class Board:
         scanned = self.store.live_claims(now, cfg.live_minutes, repo=top)     # as they were before the scan
         prev = self.store.repo_state(top)
         try:
-            dirty, head = self.git.dirty(top), self.git.head(top)
+            dirty, head = self.git.dirty(top, cfg), self.git.head(top)
         except self.git.GitUnavailable:
             return _reply()
         # replaced only if nobody replaced it since it was read: a scan that read an older state never writes over a
@@ -489,7 +571,7 @@ class Board:
         for path, mtime in dirty.items():
             if board_config.ignored(path, cfg):
                 continue
-            when = mtime if mtime != -1.0 else self._deleted_at(path)
+            when = mtime if mtime != -1.0 else self._deleted_at(path, cfg)
             if lo <= when <= hi:
                 if before.get(path) == mtime:
                     continue                             # as it was when this command started
@@ -515,9 +597,12 @@ class Board:
             if c["session"] == event.session or c["path"] in dirty or c.get("uncertain") or c["path"] in pending:
                 continue                                 # (an edit still landing is its owner's, not undone)
             try:
-                when = os.lstat(c["path"]).st_mtime
+                info = board_config.lstat(c["path"], cfg)
+                if info is None:
+                    continue                             # its folder now leads into a skip folder: not looked at
+                when = info.st_mtime
             except OSError:
-                when = self._deleted_at(c["path"])
+                when = self._deleted_at(c["path"], cfg)
             else:
                 if when == c.get("mtime"):
                     continue                             # as that session left it: its own change put it back
@@ -533,7 +618,7 @@ class Board:
         self.store.record_commits(top, event.session, commits, now)
         # a file no longer dirty was committed, reverted or stashed: every session's claim on it ends, unless a change
         # refreshed the claim while git looked
-        self.store.end_unchanged_claims([c for c in scanned if c["path"] not in dirty], now)
+        self._end_clean_claims(scanned, dirty, cfg, now)
         maybe = (" Another session ran a command in this repo at the same time, so the change may be its."
                  if uncertain else "")
         notes = []
@@ -638,8 +723,12 @@ class Board:
             top = self._top_dir(request.get("cwd") or "", cfg)
             rows = self._others_here({top} if top else set(), cfg, now)
             title = (f"cortex board: {len(rows)} live session{'s' if len(rows) != 1 else ''} in {top}" if top
+                     else f"cortex board: no folder is looked in ({cfg.skip_why}); use scope \"all\" for every "
+                          "session" if cfg.skip_all
                      else "cortex board: this folder is not in a git repo; use scope \"all\" for every session")
         out = [title]
+        if scope == "all" and cfg.skip_all:
+            out.append(f"cortex board: no folder is looked in ({cfg.skip_why})")
         for s, claims in rows:
             out.append(self._line(s, claims, now))
             out += [f"    {c['path']} ({c['how']}, {_ago(now, c['last'])}{', uncertain' if c['uncertain'] else ''})"
@@ -694,9 +783,9 @@ class Board:
             if not self._repo_ok(top, cfg):
                 continue
             try:
-                dirty = self.git.dirty(top)
+                dirty = self.git.dirty(top, cfg)
             except self.git.GitUnavailable:
                 continue
             # a claim a change refreshed during the scan is left alone
-            self.store.end_unchanged_claims([c for c in claims if c["path"] not in dirty], now)
+            self._end_clean_claims(claims, dirty, cfg, now)
         self.store.prune(now)
