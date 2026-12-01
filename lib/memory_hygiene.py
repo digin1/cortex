@@ -160,7 +160,8 @@ def _real_parent(folder, others, blocked=()):
     """(folder by its real name, the links in its parent resolved, or None when that is how it is written or cannot be
     found out; _walk's reason). Only the parent's parts are looked at, never the folder itself (a mount that may hang),
     none inside another listed folder ("inside": the spelled name stands; if a link in that folder leads out, list its
-    target too) and none named like one ("blocked": skip_folders then stops the check). A folder that is itself a link
+    target too) and none named like one ("blocked": skip_folders tries it again once the names blocking it are known, and stops
+    the check only when a pass finds none). A folder that is itself a link
     is not followed: list its target too."""
     parent, name = os.path.split(folder)
     done, why = _walk(parent.split("/")[1:], others, blocked=blocked)
