@@ -55,7 +55,9 @@ fi
 MERGED=$(echo "$RESULT" | /usr/bin/python3 -c "
 import sys, json
 try:
-    d = json.loads(sys.stdin.read().split('\n')[-1])
+    raw = sys.stdin.read().strip()
+    i = raw.rfind('\n{')               # the summary is printed last, as indented JSON: its first line is a bare {
+    d = json.loads(raw[i + 1:] if i >= 0 else raw)
     parts = []
     if d.get('duplicates_merged', 0) > 0:
         parts.append(f\"-{d['duplicates_merged']} dupes\")

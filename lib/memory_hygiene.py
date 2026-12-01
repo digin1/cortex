@@ -96,20 +96,23 @@ def skip_folders():
     # Each also by its real name, the links in its parent resolved: _probe compares real paths (review round 8). No
     # part named like a listed folder whose real name is not known yet is looked at meanwhile: it may be that folder
     # (round 9). The names are found in passes: a real name once known goes in as a folder instead of its name being
-    # blocked; an entry whose real name stays unknown (its parent leads into another listed folder, is not there, or
-    # cannot be looked at) keeps its name blocked for good; a pass that finds none stops the check, since the folders
-    # not to look in are then unknown (rounds 10 and 11).
-    real, pending, unsure = [], list(listed), set()
+    # blocked, and a pass that finds none stops the check, since the folders not to look in are then unknown (rounds
+    # 10 and 11). An entry whose parent is not there, or lies in another listed folder, needs no block: nothing can
+    # reach it but through that folder, which no walk enters. One whose parent could not be looked at (no permission,
+    # a stale network handle) stops the check: where it really is cannot be known, and the part may answer again
+    # before the check is over (round 12).
+    real, pending = [], list(listed)
     while pending:
-        blocked = unsure | {_key(os.path.basename(f)) for f in pending}
+        blocked = {_key(os.path.basename(f)) for f in pending}
         left = []
         for f in pending:
             alias, why = _real_parent(f, BUILTIN_SKIP + tuple(o for o in listed if o != f) + tuple(real), blocked)
             if why == "blocked":
                 left.append(f)
-            elif why:
-                unsure.add(_key(os.path.basename(f)))
-            elif alias:
+            elif why == "unknown":
+                return None, ("%s in %s: the real name of %s cannot be found: a part on the way to it could not be "
+                              "looked at" % (SKIP_KEY, path, f))
+            elif alias:          # "gone" and "inside" give none and need no block
                 real.append(alias)
         if len(left) == len(pending):
             return None, ("%s in %s: the real name of %s cannot be found without looking where a listed folder "
@@ -149,7 +152,7 @@ def _walk(parts, folders, done="/", blocked=()):
             return None, "gone"                  # not there: as os.path.exists
         except (OSError, ValueError):
             return None, "unknown"               # could not be looked at: _probe takes it as not there (as
-                                                 # os.path.exists), skip_folders as a real name it cannot know
+                                                 # os.path.exists); skip_folders stops the check
         todo = target.split("/") + todo          # an absolute target starts again from the top
         if target.startswith("/"):
             done = "/"

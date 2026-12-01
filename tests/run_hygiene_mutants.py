@@ -31,6 +31,10 @@ MUTANTS = [  # (name, old, new): old must be found exactly once
      "BUILTIN_SKIP + tuple(o for o in listed if o != f), blocked)"),
     ("a pass that finds no real name taken as done", "        if len(left) == len(pending):\n            return None, (",
      "        if len(left) == len(pending):\n            break\n            return None, ("),
+    ("an absent or nested entry's name kept blocked", "        blocked = {_key(os.path.basename(f)) for f in pending}",
+     "        blocked = {_key(os.path.basename(f)) for f in listed}"),
+    ("a part that cannot be looked at taken as not there", '            elif why == "unknown":', "            elif False:"),
+    ("a part that cannot be looked at called gone", '            return None, "unknown"', '            return None, "gone"'),
     ("a name collision taken as covered", '        if why == "blocked":', '        if False:'),
     ("a colon starts a path", r"""(?<![^\s`"'(\[<{,;=|*])""", r"""(?<![^\s`"'(\[<{,;:=|*])"""),
     ("the top folder needs no boundary", r"""(/(?:home|app|tmp|local|usr|dev)(?:/[\w.+\-]*)+)""",
@@ -78,9 +82,7 @@ MUTANTS = [  # (name, old, new): old must be found exactly once
 # (no planted bug for a skip folder of "/" or for a folder whose name merely starts like a skipped one: both would only
 # skip more, never look anywhere new; and none for phase_path_validation's own early skip, which _probe repeats on every
 # part of the path, so removing it changes nothing a test can see; and none for the "//" a folder keeps through normpath
-# since round 8: the folder is also listed by its real name, which has one slash, so that alone already matches; and
-# none for "unknown" against "gone" in _walk, or for keeping an unresolved entry's name blocked: both reach the same
-# answer as "gone" today (not there for _probe, a name kept blocked for skip_folders), so no test can tell them apart)
+# since round 8: the folder is also listed by its real name, which has one slash, so that alone already matches)
 
 
 def run_tests(copy, d):

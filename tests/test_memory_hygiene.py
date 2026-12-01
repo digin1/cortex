@@ -9,6 +9,7 @@ real mount is named or touched.
 
 Run: cd ~/.claude/skills/cortex && LD_LIBRARY_PATH="" python3 -m pytest tests/test_memory_hygiene.py -q -p no:qt
 """
+import errno
 import io
 import json
 import os
@@ -122,6 +123,33 @@ class DocumentedWriter(unittest.TestCase):
         self.assertNotEqual(self.run_writer(config, "auto_skills", "false").returncode, 0)
         with open(config) as fh:
             self.assertEqual(fh.read(), "[1, 2]")
+
+
+class HookActivityLine(unittest.TestCase):
+    """memory_hygiene.sh puts the hygiene's summary on the activity line: the summary is the last thing the hygiene
+    prints, as indented JSON after its log lines (review round 12: the parser read only the last line, so it never
+    read the summary). A copy of the hook runs a stand-in hygiene in a throwaway home."""
+
+    def run_hook(self, summary):
+        import subprocess
+        d = tempfile.mkdtemp(prefix="cortex-hook-", dir="/tmp")
+        self.addCleanup(shutil.rmtree, d, True)
+        home = os.path.join(d, "home")
+        os.makedirs(os.path.join(d, "copy", "lib"))
+        os.makedirs(os.path.join(home, ".claude"))
+        shutil.copy(os.path.join(ROOT, "memory_hygiene.sh"), os.path.join(d, "copy", "memory_hygiene.sh"))
+        with open(os.path.join(d, "copy", "lib", "memory_hygiene.py"), "w") as fh:
+            fh.write("import json\nprint('[hygiene] a log line')\nprint(json.dumps(%r, indent=2))\n" % summary)
+        subprocess.run(["bash", os.path.join(d, "copy", "memory_hygiene.sh")], env=dict(os.environ, HOME=home),
+                       capture_output=True, text=True, timeout=60)
+        activity = os.path.join(home, ".claude", ".cortex_activity")
+        return open(activity).read() if os.path.exists(activity) else ""
+
+    def test_a_skipped_path_check_reaches_the_activity_line(self):
+        self.assertIn("hygiene: path check skipped", self.run_hook({"path_check_skipped": "a reason"}))
+
+    def test_the_counts_reach_the_activity_line(self):
+        self.assertIn("hygiene: 2 stale", self.run_hook({"stale_paths_flagged": 2, "duplicates_merged": 0}))
 
 
 class PathCheck(unittest.TestCase):
@@ -296,6 +324,43 @@ class PathCheck(unittest.TestCase):
         flagged, stale, _looked, _out = self.check("%s is gone" % gone, summary=summary)
         self.assertNotIn("path_check_skipped", summary)
         self.assertEqual((flagged, stale), (1, {"m0": gone}))
+
+    def test_an_absent_or_nested_entry_with_a_common_name_does_not_stop_the_check(self):
+        # review round 12: an entry whose parent is not there, or lies in another listed folder, kept its name blocked
+        # for good, so another entry passing a folder of that name stopped the whole check for nothing
+        os.makedirs(os.path.join(self.tmp, "work", "data", "raw"))
+        os.makedirs(os.path.join(self.tmp, "mnt"))
+        gone = os.path.join(self.tmp, "gone.txt")
+        for first in ([os.path.join(self.tmp, "absent", "data")],                                  # parent not there
+                      [os.path.join(self.tmp, "mnt"), os.path.join(self.tmp, "mnt", "data")]):  # under a listed one
+            with self.subTest(first=first[-1]):
+                self.write_config({"hygiene_skip_paths": first + [os.path.join(self.tmp, "work", "data", "raw")]})
+                summary = {}
+                flagged, stale, _looked, _out = self.check("%s is gone" % gone, summary=summary)
+                self.assertNotIn("path_check_skipped", summary)
+                self.assertEqual((flagged, stale), (1, {"m0": gone}))
+
+    def test_a_part_that_cannot_be_looked_at_while_a_real_name_is_found_stops_the_check(self):
+        # review round 12: the entry was then known only as written, and when the part answered again later in the
+        # same run the check looked inside the folder by its real name
+        real = os.path.join(self.tmp, "realroot")
+        os.makedirs(os.path.join(real, "mount"))
+        open(os.path.join(real, "mount", "table.csv"), "w").close()
+        os.symlink(real, os.path.join(self.tmp, "linkroot"))
+        self.mount = os.path.join(real, "mount")
+        self.write_config({"hygiene_skip_paths": [os.path.join(self.tmp, "linkroot", "mount")]})
+        true_lstat, failed, target = os.lstat, [], os.path.realpath(real)     # realpath: macOS's /tmp is a link
+
+        def flaky(p, *a, **kw):        # the link's target fails once (a stale network handle), then answers
+            if os.fspath(p) == target and not failed:
+                failed.append(p)
+                raise OSError(errno.EIO, "stale handle, for this test")
+            return true_lstat(p, *a, **kw)
+        summary = {}
+        with mock.patch.object(M.os, "lstat", side_effect=flaky):
+            self.check("the table is %s/table.csv" % self.mount, summary=summary)
+        self.assertEqual(self.in_mount(), [])
+        self.assertIn("path_check_skipped", summary)
 
     def test_two_folders_each_named_inside_the_others_parent_stop_the_check(self):
         # review round 11: when no pass can find a real name without looking where another listed folder may be, the
