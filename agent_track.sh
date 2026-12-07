@@ -73,7 +73,7 @@ if description:
                     }
                 }))
                 sys.exit(0)
-    except:
+    except Exception:
         pass
 
 # No context to inject — silent exit
